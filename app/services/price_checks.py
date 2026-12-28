@@ -1,0 +1,716 @@
+"""Look for faults in the past prices the strategy backtests use.
+
+Read-only over the active backtest snapshot's pinned price revisions, the
+index membership and any second price source on disk. The checks are the ones
+that found real faults by hand in GH-149: a ticker reused by another company,
+returns a second source does not show, stuck or barely traded prices, missing
+days, and one company stored twice. They raise suspicions, not verdicts; the
+user decides, and the stored prices are never changed.
+"""
+
+import gzip
+import json
+import math
+import sqlite3
+import subprocess
+import sys
+from collections.abc import Callable, Iterable
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from app.core.config import (
+    BACKTEST_DB,
+    EODHD_PRICE_DIRS,
+    HISTORICAL_PRICE_CACHE,
+    INDEX_MEMBERSHIP_DB,
+    PRICE_CHECKS_DB,
+    ROOT_DIR,
+    WIKI_PRICES_DB,
+)
+from app.repositories.historical_price_repo import (
+    HistoricalPriceRepository,
+    StoredHistoricalEvidence,
+)
+from app.repositories.price_checks_repo import (
+    Kind,
+    PriceChecksRepository,
+    PriceComparison,
+    PriceFinding,
+    PriceFix,
+    Source,
+    SourcePrices,
+)
+from app.services.index_membership.coverage import read_only
+
+#: Prices before this are not used by any backtest.
+CHECK_FROM = pd.Timestamp("2000-01-01")
+#: A one-day move this large needs a second source to confirm it.
+JUMP = 0.25
+#: Sources whose returns for a day differ by more than this disagree.
+DAY_GAP = 0.10
+#: Two sources of one company's daily returns correlate above this.
+SAME_COMPANY = 0.90
+#: Two different companies' daily returns do not correlate above this.
+DUPLICATE = 0.97
+#: An index member trades far more than this many dollars a day.
+MIN_DOLLAR_VOLUME = 1_000_000
+#: This many closes in a row at one price is not real trading.
+STUCK_DAYS = 10
+#: Calendar days of missing prices worth reporting.
+GAP_DAYS = 30
+MIN_DAYS = 60
+MAX_EVIDENCE = 5
+#: Exits after which a company's own shares stop trading.
+GONE = {
+    "acquisition": "was taken over",
+    "bankruptcy": "went bankrupt",
+    "delisting": "was delisted",
+}
+
+#: Each second source's total-return ``index`` and as-traded ``traded`` close.
+Others = dict[Source, pd.DataFrame]
+Spans = tuple[tuple[pd.Timestamp, pd.Timestamp], ...]
+Fixes = list[PriceFix]
+
+
+@dataclass(frozen=True)
+class Exit:
+    """When and why a company left the index."""
+
+    day: pd.Timestamp
+    reason: str
+
+
+@dataclass(frozen=True)
+class Stock:
+    """One stock's stored prices and when it was in the index."""
+
+    security_id: str
+    ticker: str
+    data_revision: str
+    provider: str
+    spans: Spans
+    #: Daily total-return index, closes (split-adjusted and as traded) and
+    #: dollar volume by session.
+    prices: pd.DataFrame
+
+
+def _finding(
+    stock: Stock,
+    kind: Kind,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    summary: str,
+    evidence: Iterable[str] = (),
+) -> PriceFinding:
+    return PriceFinding(
+        security_id=stock.security_id,
+        kind=kind,
+        ticker=stock.ticker,
+        data_revision=stock.data_revision,
+        start_date=start.date(),
+        end_date=end.date(),
+        summary=summary,
+        evidence=tuple(evidence),
+    )
+
+
+def in_index(stock: Stock) -> pd.DataFrame:
+    """Return the prices of the days the stock was in the index."""
+    days = stock.prices.index
+    inside = np.zeros(len(days), dtype=bool)
+    for start, end in stock.spans:
+        inside |= (days >= start) & (days < end)
+    return stock.prices[inside]
+
+
+def check_identity(stock: Stock, exits: Iterable[Exit]) -> PriceFinding | None:
+    """Flag prices that start late or outlive the company: a reused ticker."""
+    if stock.prices.empty or not stock.spans:
+        return None
+    first, last = stock.prices.index[0], stock.prices.index[-1]
+    slack = pd.Timedelta(days=GAP_DAYS)
+    reasons: list[tuple[str, pd.Timestamp, pd.Timestamp]] = []
+    for start, end in stock.spans:
+        if first > start + slack:
+            text = (
+                f"Joined the index by {start.date()}, but prices only start"
+                f" {first.date()}."
+            )
+            reasons.append((text, start, end))
+    for left in exits:
+        if left.reason in GONE and last > left.day + slack:
+            text = (
+                f"The company {GONE[left.reason]} in {left.day:%B %Y}, but prices"
+                f" run to {last.date()}."
+            )
+            reasons.append((text, stock.spans[0][0], left.day))
+    if not reasons:
+        return None
+    return _finding(
+        stock,
+        "identity",
+        min(start for _, start, _ in reasons),
+        min(max(end for _, _, end in reasons), last),
+        reasons[0][0],
+        [text for text, _, _ in reasons[1:]],
+    )
+
+
+def check_gap(stock: Stock, sessions: pd.DatetimeIndex) -> PriceFinding | None:
+    """Flag long stretches in the index without a price.
+
+    Prices that only start after the stock joined are ``check_identity``'s.
+    """
+    held = stock.prices.index
+    if held.empty:
+        return None
+    found: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+    for start, end in stock.spans:
+        expected = sessions[(sessions >= max(start, held[0])) & (sessions < end)]
+        # Each expected day's position among held days is constant across a hole.
+        position = held.searchsorted(expected)
+        missing = ~expected.isin(held)
+        for hole in np.unique(position[missing]):
+            days = expected[missing & (position == hole)]
+            if (days[-1] - days[0]).days >= GAP_DAYS:
+                found.append((days[0], days[-1]))
+    if not found:
+        return None
+    days = sum((end - start).days + 1 for start, end in found)
+    return _finding(
+        stock,
+        "gap",
+        found[0][0],
+        found[-1][1],
+        f"No prices for {days:,} days while in the index.",
+        [f"{a.date()} to {b.date()}" for a, b in found[:MAX_EVIDENCE]],
+    )
+
+
+def check_volume(stock: Stock) -> PriceFinding | None:
+    """Flag years that barely trade and prices that do not move."""
+    prices = in_index(stock)
+    if len(prices) < MIN_DAYS:
+        return None
+    reasons: list[tuple[str, pd.Timestamp, pd.Timestamp]] = []
+    dollars = prices.dollars.fillna(0)
+    for year, traded in dollars.groupby(pd.DatetimeIndex(prices.index).year):
+        if len(traded) >= 20 and traded.median() < MIN_DOLLAR_VOLUME:
+            text = f"{year}: usually ${traded.median():,.0f} of shares a day"
+            reasons.append((text, traded.index[0], traded.index[-1]))
+    moved = np.flatnonzero(np.diff(prices.close.to_numpy(), prepend=np.nan) != 0)
+    lengths = np.diff(moved, append=len(prices))
+    for first, length in zip(moved, lengths):
+        if length >= STUCK_DAYS:
+            days = prices.index[first : first + length]
+            text = f"{length} days at {prices.close.iloc[first]:,.2f}"
+            reasons.append((f"{text} from {days[0]:%Y-%m-%d}", days[0], days[-1]))
+    if not reasons:
+        return None
+    return _finding(
+        stock,
+        "volume",
+        min(start for _, start, _ in reasons),
+        max(end for _, _, end in reasons),
+        "Trades far too little for a large company, or its price is stuck.",
+        [text for text, _, _ in reasons[:MAX_EVIDENCE]],
+    )
+
+
+def _days(count: int) -> str:
+    return f"{count} day{'' if count == 1 else 's'}"
+
+
+def compare(
+    stock: Stock, others: Others, start: pd.Timestamp, end: pd.Timestamp
+) -> PriceComparison:
+    """Return what every source shows between two days."""
+
+    def shown(prices: pd.DataFrame) -> SourcePrices:
+        rows = prices.reindex([start, end])
+        before, after = (None if pd.isna(v) else float(v) for v in rows.traded)
+        change = float(rows["index"].iloc[1] / rows["index"].iloc[0] - 1)
+        return SourcePrices(
+            before=before, after=after, change=change if math.isfinite(change) else None
+        )
+
+    every: Others = {"App": stock.prices, **others}
+    return PriceComparison(
+        start=start.date(),
+        end=end.date(),
+        provider=stock.provider,
+        sources={name: shown(prices) for name, prices in every.items()},
+    )
+
+
+def _compared(stock: Stock, others: Others, finding: PriceFinding) -> PriceFinding:
+    """Add the prices at both ends of a finding that names no single days."""
+    days = stock.prices.loc[str(finding.start_date) : str(finding.end_date)].index
+    if finding.kind == "duplicate" or finding.comparisons or len(days) < 2:
+        return finding
+    ends = compare(stock, others, days[0], days[-1])
+    return finding.model_copy(update={"comparisons": (ends,)})
+
+
+def fix_prices(prices: pd.DataFrame, fix: PriceFix) -> pd.DataFrame:
+    """Return one source's prices with a split or payout put right.
+
+    A split can be missing or counted twice; whichever way leaves the smaller
+    move that day is the one applied.
+    """
+    day = pd.Timestamp(fix.day)
+    place = int(prices.index.searchsorted(day))
+    if place in (0, len(prices)) or prices.index[place] != day:
+        raise ValueError(f"{fix.source} has no price change for {fix.ticker} that day")
+    index = prices["index"].copy()
+    growth = float(index.iloc[place] / index.iloc[place - 1])
+    if fix.kind == "payout":
+        fixed = growth + fix.amount / float(prices.traded.iloc[place - 1])
+    else:
+        fixed = min(
+            growth * fix.amount, growth / fix.amount, key=lambda g: abs(math.log(g))
+        )
+    index.iloc[place:] *= fixed / growth
+    return prices.assign(index=index)
+
+
+def _fixed(
+    prices: pd.DataFrame, stock_key: tuple[str, str], source: Source, fixes: Fixes
+) -> pd.DataFrame:
+    for fix in fixes:
+        if ((fix.security_id, fix.data_revision), fix.source) == (stock_key, source):
+            try:
+                prices = fix_prices(prices, fix)
+            except ValueError:
+                continue  # That source's file changed since; the flag returns.
+    return prices
+
+
+def check_returns(stock: Stock, others: Others) -> list[PriceFinding]:
+    """Compare daily returns with other sources; flag what none confirms."""
+    index = in_index(stock)["index"]
+    own = index.pct_change().iloc[1:]
+    if own.empty:
+        return []
+    gaps: dict[str, pd.Series] = {}
+    unlike: list[str] = []
+    for name, other in others.items():
+        both = pd.concat([index, other["index"]], axis=1, join="inner").dropna()
+        change = both.pct_change().iloc[1:]
+        if change.empty:
+            continue
+        ours, theirs = change.iloc[:, 0], change.iloc[:, 1]
+        gaps[name] = (ours - theirs).abs()
+        # Capped, so one bad day does not look like a different company.
+        cap = (-DAY_GAP, DAY_GAP)
+        alike = float(ours.clip(*cap).corr(theirs.clip(*cap)))
+        if len(both) >= MIN_DAYS and alike < SAME_COMPANY:
+            unlike.append(
+                f"Moves differently from {name}: {alike:.0%} alike over"
+                f" {len(both):,} days. One of them may be another company."
+            )
+    # A day's gap is the best any source manages: one agreeing source is enough.
+    gap = pd.DataFrame(gaps, index=own.index).min(axis=1)
+    wrong = gap[gap > DAY_GAP].sort_values(ascending=False)
+
+    def shown(days: pd.Index) -> tuple[PriceComparison, ...]:
+        """Compare the largest of these days with the day before each."""
+        places = index.index.get_indexer(days[:MAX_EVIDENCE])
+        return tuple(
+            compare(stock, others, index.index[i - 1], index.index[i]) for i in places
+        )
+
+    found: list[PriceFinding] = []
+    if unlike or len(wrong):
+        summary = " ".join(unlike) or (
+            f"No second source shows our price change on {_days(len(wrong))}."
+            " Look for a missing payout or split."
+        )
+        span = own.index if unlike else wrong.index
+        found.append(
+            _finding(stock, "disagree", span.min(), span.max(), summary).model_copy(
+                update={"comparisons": shown(wrong.index)}
+            )
+        )
+    alone = own[(own.abs() > JUMP) & gap.isna()]
+    if len(alone):
+        largest = alone.reindex(alone.abs().sort_values(ascending=False).index)
+        found.append(
+            _finding(
+                stock,
+                "jump",
+                alone.index.min(),
+                alone.index.max(),
+                f"Moved more than {JUMP:.0%} on {_days(len(alone))}, with no second"
+                " source to confirm it.",
+            ).model_copy(update={"comparisons": shown(largest.index)})
+        )
+    return found
+
+
+def check_duplicates(stocks: list[Stock]) -> list[PriceFinding]:
+    """Flag pairs of stocks whose returns are nearly the same."""
+    by_id = {s.security_id: s for s in stocks}
+    returns = pd.DataFrame(
+        {key: s.prices["index"].pct_change() for key, s in by_id.items()}
+    )
+    alike = returns.corr(min_periods=250).to_numpy()
+    matches: dict[str, list[tuple[str, float]]] = {}
+    for a, b in zip(*np.where(np.triu(alike > DUPLICATE, k=1))):
+        left, right = returns.columns[a], returns.columns[b]
+        matches.setdefault(left, []).append((right, float(alike[a, b])))
+    found = []
+    for key, pairs in matches.items():
+        stock = by_id[key]
+        names = ", ".join(by_id[other].ticker for other, _ in pairs)
+        days = stock.prices.index
+        found.append(
+            _finding(
+                stock,
+                "duplicate",
+                days[0],
+                days[-1],
+                f"Moves almost exactly like {names}. The same company twice, or"
+                " two share classes?",
+                [f"{by_id[o].ticker}: {v:.1%} alike" for o, v in pairs[:MAX_EVIDENCE]],
+            )
+        )
+    return found
+
+
+def total_return(close: pd.Series, dividend: pd.Series, split: pd.Series) -> pd.Series:
+    """Chain as-traded closes, dividends and splits into a return index."""
+    growth = (close + dividend) * split / close.shift()
+    return growth.fillna(1.0).cumprod()
+
+
+def _prices(evidence: StoredHistoricalEvidence) -> pd.DataFrame:
+    """Decode one revision into return index, close and dollar volume."""
+
+    def column(name: str) -> list[float]:
+        values = (row.get(name) for row in evidence.rows)
+        return [math.nan if v is None else float.fromhex(str(v)) for v in values]
+
+    days = pd.to_datetime([str(row["session"]) for row in evidence.rows])
+    frame = pd.DataFrame(
+        {name: column(name) for name in ("close", "adj_close", "volume")}, index=days
+    )
+    frame = frame[frame.close > 0]
+    if frame.adj_close.notna().all():
+        index = frame.adj_close
+    else:
+        # Closes are already split-adjusted here; dividends are as paid.
+        dividend = pd.Series(0.0, frame.index)
+        later_splits = pd.Series(1.0, frame.index)
+        for action in evidence.actions:
+            day = pd.Timestamp(str(action["session"]))
+            value = float.fromhex(str(action["value"]))
+            if action["action_type"] == "split":
+                later_splits[frame.index < day] *= value
+            else:
+                dividend[frame.index == day] = value
+        one = pd.Series(1.0, frame.index)
+        index = total_return(frame.close, dividend / later_splits, one)
+    traded = frame.close.copy()
+    for action in evidence.actions:
+        if action["action_type"] == "split":
+            before = traded.index < pd.Timestamp(str(action["session"]))
+            traded[before] *= float.fromhex(str(action["value"]))
+    return pd.DataFrame(
+        {
+            "index": index,
+            "close": frame.close,
+            "traded": traded,
+            "dollars": frame.close * frame.volume,
+        }
+    )
+
+
+def wiki_prices(conn: sqlite3.Connection, ticker: str) -> pd.DataFrame | None:
+    """Return the WIKI archive's return index and closes for an S&P ticker."""
+    rows = conn.execute(
+        "SELECT date, close, COALESCE(ex_dividend, 0), COALESCE(split_ratio, 1)"
+        " FROM wiki_prices WHERE ticker = ? AND close > 0 ORDER BY date",
+        (ticker.replace(".", "_"),),
+    ).fetchall()
+    if not rows:
+        return None
+    days, close, dividend, split = zip(*rows)
+    frame = pd.DataFrame(
+        {"c": close, "d": dividend, "s": split}, index=pd.to_datetime(days)
+    )
+    index = total_return(frame.c, frame.d, frame.s)
+    return pd.DataFrame({"index": index, "traded": frame.c})
+
+
+def eodhd_prices(
+    ticker: str, folders: Iterable[Path] = EODHD_PRICE_DIRS
+) -> pd.DataFrame | None:
+    """Return the EODHD download's return index and closes for an S&P ticker."""
+    for folder in folders:
+        path = folder / f"{ticker.replace('.', '-')}.eod.json.gz"
+        if not path.exists():
+            continue
+        rows = json.loads(gzip.decompress(path.read_bytes()))
+        if isinstance(rows, list) and rows:
+            days = pd.to_datetime([r["date"] for r in rows])
+            columns = {"index": "adjusted_close", "traded": "close"}
+            frame = pd.DataFrame(
+                {name: [r[key] for r in rows] for name, key in columns.items()},
+                index=days,
+                dtype=float,
+            )
+            return frame[frame["index"] > 0].groupby(level=0).last()
+    return None
+
+
+@dataclass(frozen=True)
+class Member:
+    """An index member of the active snapshot and the prices pinned to it."""
+
+    security_id: str
+    ticker: str
+    data_revision: str
+    spans: Spans
+
+
+def snapshot_members(conn: sqlite3.Connection) -> list[Member]:
+    """Return the active snapshot's index members with their price revisions."""
+    active = conn.execute(
+        "SELECT profile_hash, canonical_manifest_json FROM active_snapshot_profile"
+        " JOIN snapshot_profiles USING (profile_hash)"
+        " JOIN reconstruction_rosters USING (roster_digest)"
+    ).fetchone()
+    if active is None:
+        raise ValueError("no strategy history has been prepared yet")
+    roster = json.loads(active[1])
+    tickers = {
+        (
+            row["provider"],
+            row["provider_symbol"],
+            str(row["membership_intervals"]),
+        ): row["symbol"]
+        for source in roster["sources"]
+        if source["source"] == "sp500_point_in_time"
+        for row in source["original_payload"]
+    }
+    # SQLite returns the revision of the row holding the MAX.
+    pinned = {
+        security_id: revision
+        for security_id, _, revision in conn.execute(
+            "SELECT security_id, MAX(snapshot_month), provider_data_revision"
+            " FROM snapshot_members WHERE profile_hash = ?"
+            " AND resolution = 'valid_scan' GROUP BY security_id",
+            (active[0],),
+        )
+    }
+    members = []
+    for row in roster["members"]:
+        intervals = row["membership_intervals"]
+        if not intervals or row["security_id"] not in pinned:
+            continue
+        key = (row["provider"], row["provider_symbol"], str(intervals))
+        spans = tuple(
+            (max(pd.Timestamp(start), CHECK_FROM), pd.Timestamp(end or "2099-01-01"))
+            for start, end in intervals
+            if end is None or pd.Timestamp(end) > CHECK_FROM
+        )
+        if spans:
+            members.append(
+                Member(
+                    security_id=row["security_id"],
+                    ticker=str(tickers.get(key) or row["provider_symbol"]),
+                    data_revision=pinned[row["security_id"]],
+                    spans=spans,
+                )
+            )
+    return members
+
+
+def index_exits(conn: sqlite3.Connection) -> dict[tuple[str, str], str]:
+    """Return why each ticker's membership ended, by (ticker, exit date)."""
+    return {
+        (ticker, day): reason
+        for ticker, day, reason in conn.execute(
+            "SELECT ticker, exit_date, event_type FROM terminal_events"
+            " WHERE import_id = (SELECT MAX(import_id) FROM terminal_events)"
+        )
+    }
+
+
+def check_all(
+    stocks: list[Stock],
+    exits: dict[tuple[str, str], str],
+    second_sources: Callable[[Stock], Others],
+) -> tuple[list[PriceFinding], int]:
+    """Run every check; return findings and how many had a second source."""
+    sessions = pd.DatetimeIndex([])
+    if stocks:
+        counts = pd.concat([s.prices.close for s in stocks]).groupby(level=0).size()
+        # A real session is one that most of a typical day's stocks traded on.
+        sessions = pd.DatetimeIndex(
+            counts.index[counts.to_numpy() > counts.median() / 4]
+        )
+    findings: list[PriceFinding] = []
+    compared = 0
+    for stock in stocks:
+        left = [
+            Exit(end, exits[(stock.ticker, f"{end:%Y-%m-%d}")])
+            for _, end in stock.spans
+            if (stock.ticker, f"{end:%Y-%m-%d}") in exits
+        ]
+        others = second_sources(stock)
+        compared += bool(others)
+        one = [check_identity(stock, left), check_gap(stock, sessions)]
+        one += [check_volume(stock), *check_returns(stock, others)]
+        findings += [_compared(stock, others, f) for f in one if f is not None]
+    return findings + check_duplicates(stocks), compared
+
+
+def _load(prices: HistoricalPriceRepository, member: Member, fixes: Fixes) -> Stock:
+    """Read one member's pinned prices, with the user's fixes to them."""
+    evidence = prices.get(member.data_revision)
+    key = (member.security_id, member.data_revision)
+    return Stock(
+        security_id=member.security_id,
+        ticker=member.ticker,
+        data_revision=member.data_revision,
+        provider=evidence.provider,
+        spans=member.spans,
+        prices=_fixed(_prices(evidence).loc[CHECK_FROM:], key, "App", fixes),
+    )
+
+
+def _second_sources(wiki: sqlite3.Connection, stock: Stock, fixes: Fixes) -> Others:
+    """Read the other sources' prices, with the user's fixes to them."""
+    archive = None if stock.provider == "wiki" else wiki_prices(wiki, stock.ticker)
+    found: dict[Source, pd.DataFrame | None] = {
+        "EODHD": eodhd_prices(stock.ticker),
+        "WIKI": archive,
+    }
+    key = (stock.security_id, stock.data_revision)
+    return {
+        name: _fixed(prices, key, name, fixes)
+        for name, prices in found.items()
+        if prices is not None
+    }
+
+
+def _price_store() -> HistoricalPriceRepository:
+    return HistoricalPriceRepository(lambda: read_only(HISTORICAL_PRICE_CACHE))
+
+
+def _member(security_id: str) -> Member:
+    with closing(read_only(BACKTEST_DB)) as conn:
+        for member in snapshot_members(conn):
+            if member.security_id == security_id:
+                return member
+    raise ValueError("That stock is no longer in the prepared strategy history")
+
+
+def _read(member: Member, fixes: Fixes) -> tuple[Stock, Others]:
+    stock = _load(_price_store(), member, fixes)
+    with closing(_wiki_connection()) as wiki:
+        return stock, _second_sources(wiki, stock, fixes)
+
+
+def add_fix(repo: PriceChecksRepository, fix: PriceFix) -> None:
+    """Save a split or payout and check the stock again.
+
+    Raises ``ValueError`` when it cannot apply to that source and day.
+    """
+    member = _member(fix.security_id)
+    if member.data_revision != fix.data_revision:
+        raise ValueError(f"{fix.ticker} has new prices; check prices again first")
+    stock, others = _read(member, [])
+    prices = {"App": stock.prices, **others}.get(fix.source)
+    if prices is None:
+        raise ValueError(f"{fix.source} has no prices for {fix.ticker}")
+    fix_prices(prices, fix)
+    repo.add_fix(fix)
+    _recheck(repo, member)
+
+
+def remove_fix(repo: PriceChecksRepository, fix: PriceFix) -> None:
+    """Delete a split or payout and check the stock again."""
+    member = _member(fix.security_id)
+    repo.remove_fix(fix)
+    _recheck(repo, member)
+
+
+def _recheck(repo: PriceChecksRepository, member: Member) -> None:
+    """Compare one stock's returns again; refresh its other findings' prices."""
+    stock, others = _read(member, repo.fixes())
+    kept = [
+        PriceFinding(
+            **f.model_dump(include=set(PriceFinding.model_fields) - {"comparisons"})
+        )
+        for f in repo.findings()
+        if f.security_id == stock.security_id and f.kind not in ("disagree", "jump")
+    ]
+    found = [_compared(stock, others, f) for f in kept + check_returns(stock, others)]
+    repo.replace_stock(stock.security_id, found)
+
+
+def run_checks(repo: PriceChecksRepository) -> None:
+    """Check every pinned history and store the findings of a claimed run."""
+    try:
+        with closing(read_only(BACKTEST_DB)) as conn:
+            members = snapshot_members(conn)
+        with closing(read_only(INDEX_MEMBERSHIP_DB)) as conn:
+            exits = index_exits(conn)
+        prices, fixes = _price_store(), repo.fixes()
+        stocks = []
+        for done, m in enumerate(members):
+            if done % 20 == 0:
+                repo.progress(done, len(members))
+            stocks.append(_load(prices, m, fixes))
+        repo.progress(len(members), len(members))
+        with closing(_wiki_connection()) as wiki:
+            findings, compared = check_all(
+                stocks, exits, lambda stock: _second_sources(wiki, stock, fixes)
+            )
+        repo.finish_run(findings, len(stocks), compared)
+    except Exception as error:
+        repo.fail_run(str(error) or type(error).__name__)
+        raise
+
+
+def _wiki_connection() -> sqlite3.Connection:
+    """Open the WIKI archive, or an empty stand-in when it is not installed."""
+    if WIKI_PRICES_DB.exists():
+        return read_only(WIKI_PRICES_DB)
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE wiki_prices (ticker, date, close, ex_dividend, split_ratio)"
+    )
+    return conn
+
+
+def open_repository() -> PriceChecksRepository:
+    """Return the findings store, created on first use."""
+    repo = PriceChecksRepository(lambda: sqlite3.connect(PRICE_CHECKS_DB, timeout=10))
+    repo.ensure_schema()
+    return repo
+
+
+def start_checks(repo: PriceChecksRepository) -> bool:
+    """Start the checks in their own process; ``False`` if already running."""
+    if not repo.claim_run():
+        return False
+    argv = [sys.executable, "-m", "app.cli.check_prices", "--claimed"]
+    try:
+        subprocess.Popen(
+            argv,
+            cwd=ROOT_DIR,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as error:
+        repo.fail_run(str(error))
+    return True

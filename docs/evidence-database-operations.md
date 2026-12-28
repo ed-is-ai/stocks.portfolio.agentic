@@ -38,6 +38,26 @@ with workers and application connections stopped, back up first and use a
 standard SQLite checkpoint if WAL reclamation is needed; do not treat VACUUM
 as a substitute for the planned storage migration.
 
+## Checking past prices for faults
+
+Data Quality > Past prices (or `uv run python -m app.cli.check_prices`) reads
+the active snapshot's pinned prices and flags reused tickers, returns no second
+source shows, barely traded or stuck prices, missing days and duplicates. It
+opens the evidence databases read-only. Findings and decisions live in
+`data/price_checks.db`; a decision applies to one price revision, so new prices
+reopen it. The left-out dates download as JSON rows of security id, ticker,
+first day, first day usable again and reason. App backtests do not read them
+yet.
+
+Each flag shows the closes and returns of every source side by side. When one
+source misses a split or payout, or counts a split twice, enter it on the flag
+and name that source: the stock is checked again at once. These entries are
+kept in `price_fixes`, belong to one price revision like decisions do, change no
+stored price, and are not used by backtests yet.
+
+The checks compare tickers, not company names, so a wrong company whose prices
+start in time, trade normally and match the second source is not flagged.
+
 ## Consistent offline backup
 
 Never copy just the live `.db` file: committed pages may still reside in WAL.
