@@ -26,6 +26,13 @@ HISTORICAL_PRICE_CACHE = ROOT_DIR / "data" / "historical_price_cache.db"
 INDEX_MEMBERSHIP_DB = ROOT_DIR / "data" / "index_membership.db"
 # Quandl WIKI end-of-day prices to 2018-03 (#70): a separate, read-only source.
 WIKI_PRICES_DB = ROOT_DIR / "data" / "wiki_prices.db"
+# Findings of the past-price checks and the user's decisions on them.
+PRICE_CHECKS_DB = ROOT_DIR / "data" / "price_checks.db"
+# Raw EODHD downloads, a second source for past prices (absent on most machines).
+EODHD_PRICE_DIRS = (
+    ROOT_DIR / "data" / "eodhd" / "gh149",
+    ROOT_DIR / "data" / "eodhd" / "early",
+)
 BAU_RUN_ENVELOPES_DIR = ROOT_DIR / "data" / "bau_run_envelopes"
 
 # --- Pipeline artifacts ----------------------------------------------------

@@ -25,6 +25,7 @@ from app.api.routes import (
     pipeline,
     portfolio,
     portfolios,
+    price_checks,
     settings,
     strategy_manager,
     theses,
@@ -179,6 +180,7 @@ def create_app(
         return await call_next(request)
 
     app.include_router(views.router)
+    app.include_router(price_checks.router)
     app.include_router(portfolios.router)
     app.include_router(portfolio.router)
     app.include_router(trades.router)

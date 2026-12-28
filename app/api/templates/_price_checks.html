@@ -1,0 +1,176 @@
+{# Data Quality > Past prices. Findings are suspicions; the user decides, and
+   the stored prices are never changed. #}
+{% set url = "/partials/data-quality/prices" %}
+{% set here = "status=" ~ status ~ "&kind=" ~ kind ~ "&page=" ~ page %}
+{% set running = run and run.running %}
+<div class="dq-shell" id="price-checks"
+     {% if running %}hx-get="{{ url }}" hx-trigger="every 3s" hx-target="this" hx-swap="outerHTML"{% endif %}>
+<div class="dq-head">
+  <a class="dq-back" href="/data-quality">&larr; Data Quality</a>
+  <h2>Past prices</h2>
+  <p class="dq-lead">Checks the prices your strategy backtests use for signs of
+    wrong data. A flag is a reason to look, not proof.</p>
+</div>
+
+<div class="dq-controls">
+  <button type="button" class="sm-btn sm-btn-primary" {% if running %}disabled{% endif %}
+          hx-post="/data-quality/prices/run" hx-target="#price-checks" hx-swap="outerHTML">
+    {{ "Checking…" if running else "Check prices" }}</button>
+  <span class="dq-note" role="status">
+    {% if running %}
+      {% if run.total and run.done == run.total %}Comparing {{ run.total }} stocks…
+      {% elif run.total %}Reading {{ run.done }} of {{ run.total }} stocks…
+      {% else %}Starting…{% endif %}
+    {% elif run and run.stalled %}The last check stopped before it finished. Run it again.
+    {% elif run and run.error %}The last check failed: {{ run.error }}
+    {% elif run and run.checked_at %}Checked {{ run.checked }} stocks {{ run.checked_at|relative_time }};
+      {{ run.compared }} had a second source to compare with.
+    {% else %}Not checked yet. It takes a minute or two.{% endif %}
+  </span>
+</div>
+
+{% if error %}<div class="alert alert-warning border-0" role="alert">{{ error }}</div>{% endif %}
+
+{% if not running and run and run.checked_at %}
+<div class="dq-filters" role="group" aria-label="Decision">
+  {% for slug, label in status_labels.items() %}
+  <button type="button" class="dq-filter" aria-pressed="{{ 'true' if slug == status else 'false' }}"
+          hx-get="{{ url }}?status={{ slug }}" hx-target="#price-checks" hx-swap="outerHTML">{{ label }} {{ status_counts[slug] }}</button>
+  {% endfor %}
+</div>
+<div class="dq-filters" role="group" aria-label="Problem">
+  <button type="button" class="dq-filter" aria-pressed="{{ 'true' if kind == 'all' else 'false' }}"
+          hx-get="{{ url }}?status={{ status }}" hx-target="#price-checks" hx-swap="outerHTML">All {{ status_counts[status] }}</button>
+  {% for slug, label in kind_labels.items() if kind_counts[slug] or slug == kind %}
+  <button type="button" class="dq-filter" aria-pressed="{{ 'true' if slug == kind else 'false' }}"
+          hx-get="{{ url }}?status={{ status }}&kind={{ slug }}" hx-target="#price-checks" hx-swap="outerHTML">{{ label }} {{ kind_counts[slug] }}</button>
+  {% endfor %}
+</div>
+
+{% if findings %}
+{% macro money(value, ours) %}<td{% if value is not none and ours and (value / ours - 1)|abs > 0.05 %} class="dq-off"{% endif %}>
+  {%- if value is none %}&ndash;{% else %}${{ "{:,.2f}".format(value) }}{% endif %}</td>{% endmacro %}
+{% macro percent(value, ours) %}<td{% if value is not none and ours is not none and (value - ours)|abs > 0.01 %} class="dq-off"{% endif %}>
+  {%- if value is none %}&ndash;{% else %}{{ "{:+.1%}".format(value) }}{% endif %}</td>{% endmacro %}
+{% for f in findings %}
+<article class="dq-finding" aria-label="{{ f.ticker }}: {{ kind_labels[f.kind] }}">
+  <h3>{{ f.ticker }} <span class="dq-badge dq-b-gap">{{ kind_labels[f.kind] }}</span></h3>
+  <p>{{ f.summary }}
+    <span class="dq-sec-disp">{{ f.start_date }}{% if f.end_date != f.start_date %} to {{ f.end_date }}{% endif %}</span></p>
+  {% if f.evidence %}<ul>{% for line in f.evidence %}<li>{{ line }}</li>{% endfor %}</ul>{% endif %}
+  {% if f.comparisons %}
+  <div class="table-responsive">
+  <table class="dq-table dq-compare">
+    <thead><tr><th>Date</th><th>App <small>({{ f.comparisons[0].provider }})</small></th>
+      {% for name in sources if name != "App" %}<th>{{ name }}</th>{% endfor %}</tr></thead>
+    {% for c in f.comparisons %}
+    {% set ours = c.sources["App"] %}
+    <tbody>
+      <tr><th scope="row">{{ c.start }}</th>
+        {% for name in sources %}{% set p = c.sources.get(name) %}{{ money(p.before if p else none, ours.before) }}{% endfor %}</tr>
+      <tr><th scope="row">{{ c.end }}</th>
+        {% for name in sources %}{% set p = c.sources.get(name) %}{{ money(p.after if p else none, ours.after) }}{% endfor %}</tr>
+      <tr class="dq-change"><th scope="row">Return</th>
+        {% for name in sources %}{% set p = c.sources.get(name) %}{{ percent(p.change if p else none, ours.change) }}{% endfor %}</tr>
+    </tbody>
+    {% endfor %}
+  </table>
+  </div>
+  {% endif %}
+  <div class="dq-actions">
+        <form class="dq-decide" hx-post="/data-quality/prices/decide?{{ here }}"
+              hx-target="#price-checks" hx-swap="outerHTML">
+          <input type="hidden" name="security_id" value="{{ f.security_id }}">
+          <input type="hidden" name="finding_kind" value="{{ f.kind }}">
+          <input type="hidden" name="data_revision" value="{{ f.data_revision }}">
+          {% if f.status == "open" %}
+          <button type="submit" name="verdict" value="ok" class="sm-btn sm-btn-secondary" formnovalidate
+                  aria-label="{{ f.ticker }} prices are fine">Fine</button>
+          <details>
+            <summary class="sm-btn sm-btn-secondary">Leave out…</summary>
+            <label>First day <input type="date" name="start" value="{{ f.start_date }}" required class="form-control form-control-sm"></label>
+            <label>Last day <input type="date" name="end" value="{{ f.end_date }}" required class="form-control form-control-sm"></label>
+            <label>Why <input type="text" name="note" maxlength="500" class="form-control form-control-sm" placeholder="{{ kind_labels[f.kind] }}"></label>
+            <button type="submit" name="verdict" value="exclude" class="sm-btn sm-btn-primary">Leave these dates out</button>
+          </details>
+          {% else %}
+          {% if f.status == "exclude" %}<div>{{ f.exclude_from }} to {{ f.exclude_to }}</div>{% endif %}
+          {% if f.note %}<div class="dq-sec-disp">{{ f.note }}</div>{% endif %}
+          <button type="submit" name="verdict" value="open" class="sm-btn sm-btn-secondary"
+                  aria-label="Undo the decision on {{ f.ticker }}">Undo</button>
+          {% endif %}
+        </form>
+  {% if f.status == "open" and f.kind in ("disagree", "jump") and f.comparisons %}
+  <details class="dq-fix">
+    <summary class="sm-btn sm-btn-secondary">Add a split or payout…</summary>
+    <form hx-post="/data-quality/prices/fix?{{ here }}" hx-target="#price-checks" hx-swap="outerHTML"
+          hx-disabled-elt="find button">
+      <input type="hidden" name="security_id" value="{{ f.security_id }}">
+      <input type="hidden" name="data_revision" value="{{ f.data_revision }}">
+      <input type="hidden" name="ticker" value="{{ f.ticker }}">
+      <label>Which source is wrong?
+        <select name="source" required class="form-select form-select-sm">
+          <option value="">Choose…</option>
+          {% for name in sources if name in f.comparisons[0].sources %}<option>{{ name }}</option>{% endfor %}
+        </select></label>
+      <label>What happened?
+        <select name="fix_kind" class="form-select form-select-sm">
+          <option value="split">Split</option><option value="payout">Payout</option>
+        </select></label>
+      <label>First day after it
+        <select name="day" class="form-select form-select-sm">
+          {% for c in f.comparisons %}<option>{{ c.end }}</option>{% endfor %}
+        </select></label>
+      <label>New shares per old share, or $ per share
+        <input type="number" name="amount" min="0.0001" max="1000" step="any" required class="form-control form-control-sm" placeholder="2 for a 2-for-1 split"></label>
+      <button type="submit" class="sm-btn sm-btn-primary">Save and check again</button>
+    </form>
+  </details>
+  {% endif %}
+  </div>
+</article>
+{% endfor %}
+<p class="dq-note">Prices are closes as traded that day; returns include splits and payouts.
+  <span class="dq-off">Shaded</span> is more than 5% from the app's price or 1 point from its return.
+  &ldquo;App (wiki)&rdquo; means the app's own prices came from WIKI, so WIKI cannot confirm them.</p>
+{% if pages > 1 %}
+<nav class="dq-filters dq-pages" aria-label="Pages">
+  <button type="button" class="dq-filter" {% if page == 1 %}disabled{% endif %}
+          hx-get="{{ url }}?status={{ status }}&kind={{ kind }}&page={{ page - 1 }}" hx-target="#price-checks" hx-swap="outerHTML">Previous</button>
+  <span class="dq-note">Page {{ page }} of {{ pages }}</span>
+  <button type="button" class="dq-filter" {% if page == pages %}disabled{% endif %}
+          hx-get="{{ url }}?status={{ status }}&kind={{ kind }}&page={{ page + 1 }}" hx-target="#price-checks" hx-swap="outerHTML">Next</button>
+</nav>
+{% endif %}
+{% else %}
+<p class="dq-note">Nothing here.</p>
+{% endif %}
+
+{% if fixes %}
+<h3>Splits and payouts you added</h3>
+<div class="table-responsive">
+<table class="dq-table">
+  <thead><tr><th>Stock</th><th>Source</th><th>Date</th><th>Change</th><th></th></tr></thead>
+  <tbody>
+  {% for x in fixes %}
+    <tr><td class="dq-sec-id">{{ x.ticker }}</td><td>{{ x.source }}</td><td>{{ x.day }}</td>
+      <td>{% if x.kind == "split" %}{{ "%g"|format(x.amount) }}-for-1 split{% else %}${{ "%g"|format(x.amount) }} payout{% endif %}</td>
+      <td><form hx-post="/data-quality/prices/fix?{{ here }}" hx-target="#price-checks" hx-swap="outerHTML" hx-disabled-elt="find button">
+        {% for name in ("security_id", "data_revision", "ticker", "source", "day", "amount") %}
+        <input type="hidden" name="{{ name }}" value="{{ x[name] }}">{% endfor %}
+        <input type="hidden" name="fix_kind" value="{{ x.kind }}">
+        <button type="submit" name="action" value="remove" class="sm-btn sm-btn-secondary"
+                aria-label="Remove the {{ x.ticker }} {{ x.kind }} on {{ x.day }}">Remove</button></form></td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<p class="dq-note">These correct the comparison only. The stored prices are unchanged, and backtests do not use them yet.</p>
+{% endif %}
+
+{% if status_counts["exclude"] %}
+<p class="dq-note"><a href="/data-quality/prices/left-out.json" download>Download the left-out dates</a>
+  for the research replays. Backtests run in the app do not use this list yet.</p>
+{% endif %}
+{% endif %}
+</div>
