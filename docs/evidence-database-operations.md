@@ -46,8 +46,12 @@ source shows, barely traded or stuck prices, missing days and duplicates. It
 opens the evidence databases read-only. Findings and decisions live in
 `data/price_checks.db`; a decision applies to one price revision, so new prices
 reopen it. The left-out dates download as JSON rows of security id, ticker,
-first day, first day usable again and reason. App backtests do not read them
-yet.
+first day, first day usable again and reason. 
+A new app backtest reads the left-out dates once, when it is prepared, and
+keeps them in its run record: it buys nothing inside a range and sells a
+position held when one begins at the last close before it. Runs with different
+left-out dates are not comparable. Prices from a left-out range still feed
+averages worked out after it ends.
 
 Each flag shows the closes and returns of every source side by side. When one
 source misses a split or payout, or counts a split twice, enter it on the flag

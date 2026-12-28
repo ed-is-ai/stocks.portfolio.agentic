@@ -30,6 +30,7 @@ from app.repositories.historical_price_repo import (
 from app.repositories.fx_quote_repo import FxQuoteRepository
 from app.services.backtest.backtest_launch_service import (
     BacktestLaunchService,
+    pinned_left_out_dates,
     pinned_terminal_exits,
     point_in_time_roster,
 )
@@ -430,6 +431,11 @@ class PreparationStageEngine(StageWalkEngine):
                     **base.model_dump(mode="python"),
                     "parameters": prep.parameters,
                     "terminal_exits": exits,
+                    "left_out_dates": pinned_left_out_dates(
+                        tuple(item.security_id for item in evidence),
+                        str(prep.start_month),
+                        str(prep.end_month),
+                    ),
                 }
             )
             if prep.regime_benchmark is None:
@@ -1164,6 +1170,11 @@ class BacktestExecutionEngine:
         scan_cache_month: dict[str, str] = {}
 
         def market_view_factory(session: date) -> MarketView:
+            left_out = {
+                item.security_id
+                for item in manifest.left_out_dates
+                if item.start <= session <= item.end
+            }
             return MarketView(
                 as_of_session=session,
                 profile_hash=manifest.profile_hash,
@@ -1171,6 +1182,7 @@ class BacktestExecutionEngine:
                     item.security_id: item.price_revision
                     for item in manifest.securities
                     if _shows_prices(price_windows, item.security_id, session)
+                    and item.security_id not in left_out
                 },
                 selected_universe=tuple(
                     item.security_id for item in manifest.securities

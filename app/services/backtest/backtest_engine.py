@@ -76,6 +76,7 @@ from app.services.backtest.market_planes import (
     quantize_eight,
 )
 from app.services.backtest.run_input_manifest import (
+    LeftOutDatesV1,
     RunInputManifestV1,
     SettlingExitType,
     TerminalExitV1,
@@ -168,6 +169,8 @@ class SkipReasonCode(StrEnum):
     FILL_BEYOND_END = "fill_beyond_end"
     MAX_CONCURRENT_POSITIONS = "max_concurrent_positions"
     SECURITY_EXITED = "security_exited"
+    #: The user left this security's prices out on this session (gh-151).
+    PRICES_LEFT_OUT = "prices_left_out"
     #: A fill session after the last observation, or evidence without rows.
     NO_PRICE_AFTER_EVIDENCE_END = "no_price_after_evidence_end"
     #: A fill session before the first observation (a point-in-time joiner).
@@ -384,13 +387,17 @@ class OpenPositionMarkEventV1(_EngineModel):
 
 class TerminalSettlementEventV1(_EngineModel):
     """One held position cashed out because its company left the market --
-    no commission, applied after corporate actions and before fills."""
+    no commission, applied after corporate actions and before fills.
+
+    ``left_out`` is a sale made because the user left the security's prices
+    out from ``exit_session`` (gh-151): it uses the last close before then,
+    and is applied before that session's corporate actions."""
 
     kind: Literal["terminal_settlement"] = "terminal_settlement"
     security_id: str = Field(min_length=1)
     session: date
     exit_session: date
-    exit_type: SettlingExitType
+    exit_type: SettlingExitType | Literal["left_out"]
     shares: Decimal = Field(gt=Decimal(0))
     settlement_price_native: Decimal = Field(ge=Decimal(0))
     price_basis: Literal["terminal_price", "last_close"]
@@ -940,6 +947,10 @@ class _Engine:
                 f"terminal exit {item.security_id!r} {problem}",
             )
 
+        self.left_out_dates: dict[str, list[LeftOutDatesV1]] = {}
+        for item in manifest.left_out_dates:
+            self.left_out_dates.setdefault(item.security_id, []).append(item)
+
         mics = sorted(set(self.mic_by_security.values()))
         union: set[date] = set()
         for mic in mics:
@@ -1247,12 +1258,62 @@ class _Engine:
             if self._exited(security_id, session):
                 session_events.append(self._settle_one(security_id, session))
 
+    def _left_out(self, security_id: str, session: date) -> LeftOutDatesV1 | None:
+        """The left-out range of ``security_id`` that covers ``session``."""
+        return next(
+            (
+                item
+                for item in self.left_out_dates.get(security_id, ())
+                if item.start <= session <= item.end
+            ),
+            None,
+        )
+
+    def _sell_left_out(
+        self, session: date, session_events: list[TradeLogEvent]
+    ) -> None:
+        for security_id in sorted(self.positions):
+            item = self._left_out(security_id, session)
+            if item is not None:
+                session_events.append(
+                    self._settle(
+                        security_id,
+                        session,
+                        exit_session=item.start,
+                        exit_type="left_out",
+                        price_native=None,
+                        price_as_of=item.start - timedelta(days=1),
+                        source_digest=item.digest(),
+                    )
+                )
+
     def _settle_one(self, security_id: str, session: date) -> TradeLogEvent:
         item = self.terminal_exits[security_id]
-        price_native = item.terminal_price_native
+        return self._settle(
+            security_id,
+            session,
+            exit_session=item.exit_session,
+            exit_type=item.exit_type,
+            price_native=item.terminal_price_native,
+            price_as_of=item.exit_session,
+            source_digest=item.source_digest,
+        )
+
+    def _settle(
+        self,
+        security_id: str,
+        session: date,
+        *,
+        exit_session: date,
+        exit_type: SettlingExitType | Literal["left_out"],
+        price_native: Decimal | None,
+        price_as_of: date,
+        source_digest: str,
+    ) -> TradeLogEvent:
+        """Cash out a held position at a given price, or its last close."""
         price_basis: Literal["terminal_price", "last_close"] = "terminal_price"
         if price_native is None:
-            row = self._latest_row_on_or_before(security_id, item.exit_session)
+            row = self._latest_row_on_or_before(security_id, price_as_of)
             if row is None:
                 raise _fatal(
                     SimulationErrorCode.MISSING_REQUIRED_CLOSE,
@@ -1278,8 +1339,8 @@ class _Engine:
         return TerminalSettlementEventV1(
             security_id=security_id,
             session=session,
-            exit_session=item.exit_session,
-            exit_type=item.exit_type,
+            exit_session=exit_session,
+            exit_type=exit_type,
             shares=position.shares,
             settlement_price_native=price_native,
             price_basis=price_basis,
@@ -1291,7 +1352,7 @@ class _Engine:
             fx_rate=conversion.fx_rate,
             fx_session=conversion.fx_session,
             fx_revision=conversion.fx_revision,
-            source_digest=item.source_digest,
+            source_digest=source_digest,
             sequence=self._next_seq(),
         )
 
@@ -1340,6 +1401,13 @@ class _Engine:
                 session,
                 SkipReasonCode.SECURITY_EXITED,
                 "security has left the market",
+            )
+        if self._left_out(order.security_id, session) is not None:
+            return self._skip_order(
+                order,
+                session,
+                SkipReasonCode.PRICES_LEFT_OUT,
+                "prices are left out on this session",
             )
         if self._past_evidence_end(order.security_id, session):
             return self._skip_order(
@@ -2248,6 +2316,13 @@ class _Engine:
                 SkipReasonCode.SECURITY_EXITED,
                 "security has left the market",
             )
+        if self._left_out(signal.security_id, session) is not None:
+            return self._skip_signal(
+                signal,
+                session,
+                SkipReasonCode.PRICES_LEFT_OUT,
+                "prices are left out on this session",
+            )
         if signal.security_id in self.pending:
             return self._skip_signal(
                 signal,
@@ -2336,6 +2411,13 @@ class _Engine:
                 session,
                 SkipReasonCode.SECURITY_EXITED,
                 "security has left the market",
+            )
+        if self._left_out(signal.security_id, session) is not None:
+            return None, self._skip_signal(
+                signal,
+                session,
+                SkipReasonCode.PRICES_LEFT_OUT,
+                "prices are left out on this session",
             )
         if signal.security_id in self.pending:
             return None, self._skip_signal(
@@ -2428,6 +2510,7 @@ class _Engine:
     ]:
         session_events: list[TradeLogEvent] = []
         candidate_audits: list[CandidateAuditV1] = []
+        self._sell_left_out(session, session_events)
         self._apply_actions(session, session_events)
         if self.sleeve is not None:
             self._apply_sleeve_actions(session)

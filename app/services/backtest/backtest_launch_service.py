@@ -36,7 +36,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, Mapping, cast, get_args
 
-from app.core.config import ROOT_DIR, SKILLS_DIR
+from app.core.config import PRICE_CHECKS_DB, ROOT_DIR, SKILLS_DIR
 from app.integrations.fx_history import (
     BankOfEnglandFxSeriesFetcher,
     ChainedFxQuoteFetcher,
@@ -76,6 +76,7 @@ from app.services.backtest.point_in_time_membership import (
 )
 from app.services.backtest.reconstruction_roster import CapturedRosterV1
 from app.services.backtest.run_input_manifest import (
+    LeftOutDatesV1,
     PinnedSecurityEvidenceV1,
     RunInputManifestError,
     SettlingExitType,
@@ -113,6 +114,7 @@ from app.services.backtest.trading_calendar import (
     CalendarContractError,
     TradingCalendar,
 )
+from app.services.price_checks import open_repository
 
 #: The only currency pair v1 needs to resolve -- ``base_currency`` and every
 #: evidence ``currency`` are both closed to ``{"GBP", "USD"}`` (the same
@@ -268,6 +270,43 @@ def pinned_terminal_exits(
                 f"The terminal exit of {member.security_id!r} is malformed."
             ) from exc
     return tuple(exits)
+
+
+def pinned_left_out_dates(
+    security_ids: tuple[str, ...], start_month: str, end_month: str
+) -> tuple[LeftOutDatesV1, ...]:
+    """Pin the dates the user left out on Data Quality > Past prices (gh-151).
+
+    Ranges are cut to the run window and joined where they overlap, so equal
+    effective choices give equal runs.
+    """
+    if not PRICE_CHECKS_DB.exists():
+        return ()
+    first = _month_start(start_month)
+    last = _month_after(end_month) - timedelta(days=1)
+    wanted = set(security_ids)
+    chosen = sorted(
+        (f.security_id, max(f.exclude_from, first), min(f.exclude_to, last))
+        for f in open_repository().findings()
+        if f.status == "exclude"
+        and f.security_id in wanted
+        and f.exclude_from is not None
+        and f.exclude_to is not None
+        and f.exclude_from <= last
+        and f.exclude_to >= first
+    )
+    joined: list[LeftOutDatesV1] = []
+    for security_id, start, end in chosen:
+        previous = joined[-1] if joined else None
+        if (
+            previous is not None
+            and previous.security_id == security_id
+            and start <= previous.end + timedelta(days=1)
+        ):
+            joined.pop()
+            start, end = previous.start, max(previous.end, end)
+        joined.append(LeftOutDatesV1(security_id=security_id, start=start, end=end))
+    return tuple(joined)
 
 
 @dataclass(frozen=True)
@@ -678,6 +717,11 @@ class BacktestLaunchService:
                 starting_capital=command.starting_capital,
                 securities=securities,
                 terminal_exits=terminal_exits,
+                left_out_dates=pinned_left_out_dates(
+                    tuple(item.security_id for item in securities),
+                    command.start_month,
+                    command.end_month,
+                ),
             )
         except (RunInputManifestError, EvidenceMissingError) as exc:
             raise BacktestLaunchValidationError(
