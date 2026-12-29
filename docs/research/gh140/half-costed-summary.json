@@ -1,0 +1,10 @@
+{
+  "target": "half",
+  "net_cagr": 0.1283954794990294,
+  "net_drawdown": -0.32355004036259594,
+  "net_final_gbp": 250272.28213266746,
+  "gross_final_gbp": 390667.51123541,
+  "gross_drawdown": -0.32303972268776104,
+  "sleeve_turnover_gbp": 2050652.43537598,
+  "elapsed_seconds": 7547.3
+}
