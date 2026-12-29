@@ -31,6 +31,7 @@ from app.repositories.fx_quote_repo import FxQuoteRepository
 from app.services.backtest.backtest_launch_service import (
     BacktestLaunchService,
     pinned_left_out_dates,
+    pinned_price_corrections,
     pinned_terminal_exits,
     point_in_time_roster,
 )
@@ -66,6 +67,7 @@ from app.services.backtest.reconstruction_roster import CapturedRosterV1
 from app.services.backtest.run_input_manifest import (
     ENGINE_VERSION,
     PinnedSecurityEvidenceV1,
+    PriceCorrectionV1,
     PROTOCOL_SCHEMA_VERSION,
     RunInputManifestV1,
     RunInputManifestV3,
@@ -433,6 +435,12 @@ class PreparationStageEngine(StageWalkEngine):
                     "terminal_exits": exits,
                     "left_out_dates": pinned_left_out_dates(
                         tuple(item.security_id for item in evidence),
+                        str(prep.start_month),
+                        str(prep.end_month),
+                    ),
+                    "price_corrections": pinned_price_corrections(
+                        self._prices,
+                        evidence,
                         str(prep.start_month),
                         str(prep.end_month),
                     ),
@@ -1424,7 +1432,8 @@ class BacktestExecutionEngine:
         resolved_security_data: list[SecurityMarketDataV1] = []
         try:
             resolved_security_data.extend(
-                self._resolve_security(item) for item in manifest.securities
+                self._resolve_security(item, manifest.price_corrections)
+                for item in manifest.securities
             )
         except Exception:
             for item in resolved_security_data:
@@ -1496,7 +1505,11 @@ class BacktestExecutionEngine:
         if access is not None:
             access.close()
 
-    def _resolve_security(self, item: PinnedSecurityEvidenceV1) -> SecurityMarketDataV1:
+    def _resolve_security(
+        self,
+        item: PinnedSecurityEvidenceV1,
+        corrections: tuple[PriceCorrectionV1, ...] = (),
+    ) -> SecurityMarketDataV1:
         access = self._prices.open_read(item.price_revision)
         if access.security_id != item.security_id:
             access.close()
@@ -1504,6 +1517,9 @@ class BacktestExecutionEngine:
                 JobFailureCode.INTEGRITY_ERROR,
                 f"Pinned price evidence does not match {item.security_id!r}",
             )
+        access.corrections = tuple(
+            x for x in corrections if x.security_id == item.security_id
+        )
         return SecurityMarketDataV1(
             security_id=item.security_id,
             price_access=cast(MarketDataAccessV1, access),

@@ -2660,6 +2660,10 @@ def _result_context(repo: BacktestRepository, run_id: str) -> dict[str, object]:
             (resolve_security_label(x.security_id, identities), x.start, x.end)
             for x in result.left_out_dates
         ],
+        "corrections": [
+            (resolve_security_label(x.security_id, identities), x)
+            for x in result.price_corrections
+        ],
         "tuning_parameters": tuning_parameters(
             result.parameters,
             None if selection is None else selection.universe_parameter,

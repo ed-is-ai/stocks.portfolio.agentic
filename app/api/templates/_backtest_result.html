@@ -53,6 +53,14 @@
         </details>
       </dd>
       {% endif %}
+      {% if corrections %}
+      <dt class="col-sm-3">Added splits and payouts</dt>
+      <dd class="col-sm-9">
+        <ul class="mb-0 ps-3">
+          {% for label, x in corrections %}<li>{{ label }}, {{ x.session }}: {% if x.kind == "split" %}{{ "%g"|format(x.amount) }}-for-1 split{% else %}${{ "%g"|format(x.amount) }} per share payout{% endif %}</li>{% endfor %}
+        </ul>
+      </dd>
+      {% endif %}
       <dt class="col-sm-3">Parameters</dt>
       <dd class="col-sm-9">{%- if tuning_parameters is none -%}(defaults)
         {%- else -%}{% for key, value in tuning_parameters|dictsort %}{{ key }}={{ value }}{% if not loop.last %}, {% endif %}{% else %}(universe selection only){% endfor %}

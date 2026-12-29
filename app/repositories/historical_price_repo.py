@@ -27,6 +27,7 @@ from app.services.backtest.historical_price_evidence import (
 
 if TYPE_CHECKING:
     from app.services.backtest.market_planes import AsTradedRow, CorporateAction
+    from app.services.backtest.run_input_manifest import PriceCorrectionV1
 
 _SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -381,6 +382,8 @@ class HistoricalEvidenceReadHandle:
             tuple[str, str, int, str, str, int], tuple[Mapping[str, object], ...]
         ] = {}
         self._closed = False
+        #: The run's pinned splits and payouts for this security (gh-151).
+        self.corrections: tuple[PriceCorrectionV1, ...] = ()
 
     @property
     def metadata(self) -> HistoricalEvidenceMetadata:
@@ -442,6 +445,21 @@ class HistoricalEvidenceReadHandle:
         through: "date",
         limit: int | None = None,
         columns: Sequence[str] | None = None,
+    ) -> BoundedHistoricalEvidence:
+        """Read rows through one date, with the run's corrections applied."""
+        stored = self._stored(through=through, limit=limit, columns=columns)
+        if not self.corrections:
+            return stored
+        from app.services.backtest.price_corrections import correct
+
+        return correct(stored, self.corrections)
+
+    def _stored(
+        self,
+        *,
+        through: "date",
+        limit: int | None,
+        columns: Sequence[str] | None,
     ) -> BoundedHistoricalEvidence:
         self._ensure_open()
         if not isinstance(through, date):
@@ -510,7 +528,22 @@ class HistoricalEvidenceReadHandle:
         return None if row is None or row.session != session_date else row
 
     def actions_on(self, session_date: "date") -> "tuple[CorporateAction, ...]":
+        """Return one day's splits and dividends, corrections included."""
         self._ensure_open()
+        if any(item.session == session_date for item in self.corrections):
+            from app.services.backtest.market_planes import CorporateAction
+
+            read = self.bounded(through=session_date, limit=1)
+            return tuple(
+                CorporateAction(
+                    session=session_date,
+                    action_type=str(action["action_type"]),
+                    value=self._repository._provider_decimal(action["value"]),
+                    evidence_revision=self.data_revision,
+                )
+                for action in read.actions
+                if str(action["session"]) == session_date.isoformat()
+            )
         if self.format == "v1":
             assert self._evidence is not None
             from app.services.backtest.market_planes import CorporateAction
