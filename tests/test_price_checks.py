@@ -270,7 +270,9 @@ def test_leave_out_then_download_then_undo(
     }
     body = client.post("/data-quality/prices/decide", data=form).text
     assert 'aria-label="BBB:' in body and 'aria-label="AAA:' not in body
-    assert "Left out 1" in body and "Leave out 2010-01-04 to 2011-06-30" in body
+    assert "Left out 1" in body and "ticker reused" in body
+    blank = client.post("/data-quality/prices/decide", data=form | {"note": " "})
+    assert "was not saved: say why" in blank.text
     rows = client.get("/data-quality/prices/left-out.json").json()
     # The end is exclusive in the file, inclusive on screen.
     assert rows == [["id-AAA", "AAA", "2010-01-04", "2011-07-01", "ticker reused"]]
@@ -347,6 +349,7 @@ def test_switching_a_fix_checks_the_stock_again(
         "day": str(DAYS[300].date()),
         "fix_kind": "split",
         "amount": "2",
+        "note": "missed split",
     }
     url = "/data-quality/prices/fix"
     assert "2-for-1 split" in client.post(url, data=form).text
@@ -358,7 +361,7 @@ def test_switching_a_fix_checks_the_stock_again(
         ("true", {"identity"}),
         ("false", {"identity", "disagree"}),
     ):
-        data = {"override_id": str(item.id), "enabled": enabled}
+        data = {"override_id": str(item.id), "enabled": enabled, "note": "x"}
         client.post("/data-quality/prices/override", data=data)
         assert {f.kind for f in repo.findings()} == kinds
     assert repo.fixes() == []
@@ -397,7 +400,7 @@ def test_two_findings_with_the_same_dates_share_one_override(
     for finding in pair:
         repo.decide(finding, "exclude", date(2010, 1, 4), date(2011, 1, 4), "x")
     (item,) = repo.overrides()
-    repo.switch(item.id, False)
+    repo.switch(item.id, False, "y")
     assert {f.status for f in repo.findings()} == {"open"}
 
 
@@ -418,13 +421,21 @@ def test_the_audit_records_real_changes_and_cannot_be_edited(
     repo.add_fix(fix.model_copy(update={"amount": 12}), "typo")
     (item,) = repo.overrides()
     repo.switch(item.id, False, "not sure")
-    repo.switch(item.id, False)
+    repo.switch(item.id, False, "off already")
+    for blank in (
+        lambda: repo.switch(item.id, True, " "),
+        lambda: repo.add_fix(fix, ""),
+        lambda: repo.edit(item.id, ""),
+    ):
+        with pytest.raises(ValueError, match="say why"):
+            blank()
     repo.decide(_finding(), "ok", date(2010, 1, 4), date(2012, 1, 4), "real move")
     repo.reopen(_finding())
     repo.reopen(_finding())
     seen = [(e.action, e.note, e.state.get("amount")) for e in reversed(repo.audit())]
     assert seen == [
         ("Added", "special dividend", 10),
+        ("Changed", "saved twice", 10),
         ("Changed", "typo", 12),
         ("Turned off", "not sure", 12),
         ("Marked fine", "real move", None),
@@ -438,6 +449,35 @@ def test_the_audit_records_real_changes_and_cannot_be_edited(
         ):
             with pytest.raises(sqlite3.IntegrityError):
                 conn.execute(statement)
+
+
+def test_editing_moves_the_dates_and_keeps_the_old_ones_in_the_history(
+    client: TestClient, repo: PriceChecksRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    member = checks.Member("id-AAA", "AAA", "r2", FOREVER)
+    monkeypatch.setattr(checks, "_member", lambda _: member)
+    repo.claim_run()
+    repo.finish_run([_finding()], 1, 1)
+    for end in (date(2011, 1, 4), date(2011, 6, 1)):
+        repo.decide(_finding(), "exclude", date(2010, 1, 4), end, "reused")
+    repo.finish_run([], 1, 1, {"id-AAA": "r2"})
+    first, second = repo.overrides()
+    url = "/data-quality/prices/override/edit"
+    data = {"override_id": str(first.id), "note": "starts later"}
+    moved = data | {"start": "2010-02-01", "end": "2011-03-01"}
+    page = client.post(url, data=moved).text
+    assert "2010-01-04 to 2011-01-04" in page and "2010-02-01 to 2011-03-01" in page
+    item = next(o for o in repo.overrides() if o.id == first.id)
+    assert (item.start_date, item.end_date) == (date(2010, 2, 1), date(2011, 3, 1))
+    assert (item.reason, item.outdated) == ("starts later", False)
+    for bad, message in (
+        ({"start": "2012-01-01"}, "first day is after"),
+        ({"note": ""}, "say why"),
+        ({"start": "2010-01-04", "end": "2011-06-01"}, "already has those dates"),
+        ({"override_id": "9"}, "does not exist"),
+    ):
+        assert message in client.post(url, data=moved | bad).text
+    assert item in repo.overrides() and second in repo.overrides()
 
 
 def test_the_first_versions_choices_become_overrides_once(tmp_path: Path) -> None:

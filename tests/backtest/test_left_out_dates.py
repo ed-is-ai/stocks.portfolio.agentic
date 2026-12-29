@@ -160,7 +160,7 @@ def _decide(repo: PriceChecksRepository, *choices: tuple[str, str, str, str]) ->
     repo.finish_run(findings, 1, 1)
     for finding, (_, _, start, end) in zip(findings, choices):
         repo.decide(
-            finding, "exclude", date.fromisoformat(start), date.fromisoformat(end), ""
+            finding, "exclude", date.fromisoformat(start), date.fromisoformat(end), "x"
         )
 
 
@@ -189,7 +189,7 @@ def test_launch_pins_the_users_choices_cut_to_the_run(
     repo.finish_run([], 1, 1)  # A later check no longer finds anything.
     assert _launched(PointInTimeRepo()).left_out_dates != ()
     for item in repo.overrides():
-        repo.switch(item.id, False)
+        repo.switch(item.id, False, "x")
     assert _launched(PointInTimeRepo()).left_out_dates == ()
 
 

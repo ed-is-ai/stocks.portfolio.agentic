@@ -49,7 +49,8 @@ opens the evidence databases read-only. Everything the user decides lives in
 - `price_findings` holds the flags, replaced by every check. `price_decisions`
   says which ones the user settled; new prices for a stock reopen its flags.
 - `price_overrides` holds what backtests change: dates to leave out, and splits
-  or payouts to add. Each one is turned on or off, never deleted. It keeps
+  or payouts to add. Each has a reason and a start and end date (a split or
+  payout has one day), and is turned on or off, never deleted. It keeps
   working when the flag it came from goes away. If a stock's prices are replaced,
   the next check marks its overrides: left-out dates still apply, but added
   splits and payouts do not, because the new prices may already include them.

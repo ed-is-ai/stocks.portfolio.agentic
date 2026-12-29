@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS price_overrides (
     source        TEXT NOT NULL CHECK(source IN ('App', 'EODHD', 'WIKI')),
     start_date    TEXT NOT NULL,
     end_date      TEXT NOT NULL CHECK(end_date >= start_date),
+    reason        TEXT NOT NULL,
     amount        REAL CHECK((kind = 'leave_out') = (amount IS NULL) AND amount > 0),
     enabled       INTEGER NOT NULL CHECK(enabled IN (0, 1)),
     outdated      INTEGER NOT NULL DEFAULT 0 CHECK(outdated IN (0, 1))
@@ -154,6 +155,8 @@ class PriceOverride(BaseModel):
     start_date: date
     end_date: date
     amount: float | None
+    #: Why it was made. Blank only on some moved from the first version.
+    reason: str
     enabled: bool
     #: The last price check found that the stock's prices were replaced since.
     outdated: bool
@@ -265,6 +268,13 @@ def _insert(conn: sqlite3.Connection, findings: list[PriceFinding]) -> None:
     )
 
 
+def _given(reason: str) -> str:
+    """Return the reason, or raise ``ValueError`` when there is none."""
+    if not reason.strip():
+        raise ValueError("say why, so the history makes sense later")
+    return reason.strip()
+
+
 def _audit(
     conn: sqlite3.Connection,
     override_id: int | None,
@@ -311,11 +321,12 @@ def _change(
 def _save(
     conn: sqlite3.Connection,
     values: dict[str, object],
-    note: str,
+    reason: str,
     action: str = "Added",
     at: str | None = None,
 ) -> int:
     """Add an override, or turn on and update the one already there."""
+    values = values | {"reason": reason}
     same = ["security_id", "kind", "source", "start_date"]
     # Another range is another override; another amount changes the same one.
     same += ["end_date"] if values["kind"] == "leave_out" else ["data_revision"]
@@ -326,7 +337,7 @@ def _save(
     ).fetchone()
     if found is not None:
         change = "Changed" if found[1] else "Turned on"
-        _change(conn, found[0], note, change, **values, enabled=1, outdated=0)
+        _change(conn, found[0], reason, change, **values, enabled=1, outdated=0)
         return found[0]
     cursor = conn.execute(
         f"INSERT INTO price_overrides ({', '.join(values)}, enabled)"
@@ -337,7 +348,7 @@ def _save(
     after = _override(conn, cursor.lastrowid)
     assert after is not None
     state = after.model_dump(mode="json")
-    _audit(conn, after.id, after.ticker, action, note, state, at)
+    _audit(conn, after.id, after.ticker, action, reason, state, at)
     return after.id
 
 
@@ -516,16 +527,50 @@ class PriceChecksRepository:
         """Return the splits and payouts that are turned on."""
         return [o.fix for o in self.overrides() if o.enabled and o.fix is not None]
 
-    def add_fix(self, fix: PriceFix, note: str = "") -> None:
+    def add_fix(self, fix: PriceFix, reason: str) -> None:
         """Save, change or turn back on a split or payout."""
         with session(self._connect) as conn:
-            _save(conn, _fix_values(fix), note)
+            _save(conn, _fix_values(fix), _given(reason))
 
-    def switch(self, override_id: int, enabled: bool, note: str = "") -> None:
-        """Turn one override on or off; ``ValueError`` when there is none."""
+    def switch(self, override_id: int, enabled: bool, note: str) -> None:
+        """Turn one override on or off, saying why; its own reason stays."""
         action = "Turned on" if enabled else "Turned off"
         with session(self._connect) as conn:
-            _change(conn, override_id, note, action, enabled=int(enabled))
+            _change(conn, override_id, _given(note), action, enabled=int(enabled))
+
+    def edit(
+        self,
+        override_id: int,
+        reason: str,
+        dates: tuple[date, date] | None = None,
+        data_revision: str | None = None,
+    ) -> None:
+        """Change an override's reason and, for left-out dates, its range.
+
+        ``data_revision`` confirms it for the stock's current prices.
+        """
+        reason = _given(reason)
+        values: dict[str, object] = {"reason": reason}
+        if data_revision is not None:
+            values |= {"data_revision": data_revision, "outdated": 0}
+        with session(self._connect) as conn:
+            item = _override(conn, override_id)
+            if item is None:
+                raise ValueError("that override does not exist")
+            if dates is not None:
+                if item.kind != "leave_out":
+                    raise ValueError("a split or payout happens on one day")
+                if dates[0] > dates[1]:
+                    raise ValueError("the first day is after the last")
+                start, end = (day.isoformat() for day in dates)
+                if conn.execute(
+                    "SELECT 1 FROM price_overrides WHERE security_id = ? AND id <> ?"
+                    " AND kind = 'leave_out' AND start_date = ? AND end_date = ?",
+                    (item.security_id, override_id, start, end),
+                ).fetchone():
+                    raise ValueError("another override already has those dates")
+                values |= {"start_date": start, "end_date": end}
+            _change(conn, override_id, reason, "Changed", **values)
 
     def findings(self) -> list[ReviewedFinding]:
         """Return every finding with the decision on its price revision."""
@@ -560,13 +605,15 @@ class PriceChecksRepository:
     ) -> None:
         """Mark one finding fine, or leave dates out with an override.
 
-        Findings that need the same dates share one override.
+        Leaving dates out needs a reason. Findings that need the same dates share
+        one override.
         """
         first, last = start.isoformat(), end.isoformat()
         with session(self._connect) as conn:
             override_id = None
             if verdict == "exclude":
-                override_id = _save(conn, _leave_out(finding, first, last), note)
+                values = _leave_out(finding, first, last)
+                override_id = _save(conn, values, _given(note))
             else:
                 state = finding.model_dump(mode="json", exclude={"comparisons"})
                 _audit(conn, None, finding.ticker, "Marked fine", note, state)

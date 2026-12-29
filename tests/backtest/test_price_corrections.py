@@ -244,7 +244,7 @@ def test_only_entries_for_the_runs_own_prices_are_pinned(
         _fix("f" * 64),
         _fix(revision, security_id="not-in-run"),
     ):
-        repo.add_fix(entry)
+        repo.add_fix(entry, "x")
     assert {x.kind for x in pinned("2026-06", "2026-06")} == {"split", "payout"}
     # An earlier split changes the look-back; an earlier payout pays nobody.
     assert [x.kind for x in pinned("2026-07", "2026-07")] == ["split"]

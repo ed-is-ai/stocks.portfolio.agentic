@@ -92,12 +92,12 @@
             <summary class="sm-btn sm-btn-secondary">Leave out…</summary>
             <label>First day <input type="date" name="start" value="{{ f.start_date }}" required class="form-control form-control-sm"></label>
             <label>Last day <input type="date" name="end" value="{{ f.end_date }}" required class="form-control form-control-sm"></label>
-            <label>Why <input type="text" name="note" maxlength="500" class="form-control form-control-sm" placeholder="{{ kind_labels[f.kind] }}"></label>
+            <label>Reason <input type="text" name="note" maxlength="500" required class="form-control form-control-sm"></label>
             <button type="submit" name="verdict" value="exclude" class="sm-btn sm-btn-primary">Leave these dates out</button>
           </details>
           {% else %}
           {% if f.status == "exclude" %}<div>Left out {{ f.exclude_from }} to {{ f.exclude_to }}.
-            <a href="#override-{{ f.override_id }}">Turn off or see history</a></div>{% endif %}
+            <a href="#override-{{ f.override_id }}">Edit, turn off or see history</a></div>{% endif %}
           {% if f.note %}<div class="dq-sec-disp">{{ f.note }}</div>{% endif %}
           {% if f.status == "ok" %}<button type="submit" name="verdict" value="open" class="sm-btn sm-btn-secondary"
                   aria-label="Undo the decision on {{ f.ticker }}">Undo</button>{% endif %}
@@ -126,7 +126,7 @@
         </select></label>
       <label>New shares per old share, or $ per share
         <input type="number" name="amount" min="0.0001" max="1000" step="any" required class="form-control form-control-sm" placeholder="2 for a 2-for-1 split"></label>
-      <label>Why <input type="text" name="note" maxlength="500" class="form-control form-control-sm"></label>
+      <label>Reason <input type="text" name="note" maxlength="500" required class="form-control form-control-sm"></label>
       <button type="submit" class="sm-btn sm-btn-primary">Save and check again</button>
     </form>
   </details>
@@ -158,26 +158,36 @@
   Changes to EODHD or WIKI only correct the comparison above, because backtests do not use those prices.</p>
 <div class="table-responsive">
 <table class="dq-table">
-  <thead><tr><th>Stock</th><th>Change</th><th>Why</th><th>State</th><th>History</th></tr></thead>
+  <thead><tr><th>Stock</th><th>Change</th><th>Start</th><th>End</th><th>Reason</th><th>State</th><th>History</th></tr></thead>
   <tbody>
   {% for o in overrides %}
+    {% set dates = o.kind == "leave_out" %}
     <tr id="override-{{ o.id }}"><td class="dq-sec-id">{{ o.ticker }}</td>
-      <td>{% if o.kind == "leave_out" %}Leave out {{ o.start_date }}{% if o.end_date != o.start_date %} to {{ o.end_date }}{% endif %}
-        {% else %}{{ o.source }}: {% if o.kind == "split" %}{{ "%g"|format(o.amount) }}-for-1 split{% else %}${{ "%g"|format(o.amount) }} payout{% endif %} on {{ o.start_date }}{% endif %}
+      <td>{% if dates %}Leave prices out{% else %}{{ o.source }}: {% if o.kind == "split" %}{{ "%g"|format(o.amount) }}-for-1 split{% else %}${{ "%g"|format(o.amount) }} payout{% endif %}{% endif %}
         {% if o.outdated %}<div class="dq-sec-disp">This stock's prices were replaced since.
-          {% if o.kind == "leave_out" %}The dates are still left out: check they still need to be.{% else %}Not used: add it again if it is still needed.{% endif %}</div>{% endif %}</td>
-      <td>{{ why.get(o.id, "") }}</td>
-      <td><form class="dq-decide" hx-post="/data-quality/prices/override?{{ here }}" hx-target="#price-checks" hx-swap="outerHTML" hx-disabled-elt="find button">
+          {% if dates %}The dates are still left out: edit it to confirm or change them.{% else %}Not used: add it again if it is still needed.{% endif %}</div>{% endif %}</td>
+      <td class="text-nowrap">{{ o.start_date }}</td>
+      <td class="text-nowrap">{{ o.end_date if dates else "That day only" }}</td>
+      <td>{{ o.reason or "None recorded" }}</td>
+      <td><b>{{ "On" if o.enabled else "Off" }}</b>
+        <form class="dq-decide" hx-post="/data-quality/prices/override?{{ here }}" hx-target="#price-checks" hx-swap="outerHTML" hx-disabled-elt="find button">
         <input type="hidden" name="override_id" value="{{ o.id }}">
         <input type="hidden" name="enabled" value="{{ 'false' if o.enabled else 'true' }}">
-        <b>{{ "On" if o.enabled else "Off" }}</b>
         <details><summary class="sm-btn sm-btn-secondary text-nowrap" aria-label="Turn {{ 'off' if o.enabled else 'on' }} the {{ o.ticker }} override from {{ o.start_date }}">Turn {{ "off" if o.enabled else "on" }}…</summary>
-          <label>Why <input type="text" name="note" maxlength="500" class="form-control form-control-sm"></label>
+          <label>Why <input type="text" name="note" maxlength="500" required class="form-control form-control-sm"></label>
           <button type="submit" class="sm-btn sm-btn-primary">Turn {{ "off" if o.enabled else "on" }}</button>
+        </details></form>
+        <form class="dq-decide" hx-post="/data-quality/prices/override/edit?{{ here }}" hx-target="#price-checks" hx-swap="outerHTML" hx-disabled-elt="find button">
+        <input type="hidden" name="override_id" value="{{ o.id }}">
+        <details><summary class="sm-btn sm-btn-secondary" aria-label="Edit the {{ o.ticker }} override from {{ o.start_date }}">Edit…</summary>
+          {% if dates %}<label>Start <input type="date" name="start" value="{{ o.start_date }}" required class="form-control form-control-sm"></label>
+          <label>End <input type="date" name="end" value="{{ o.end_date }}" required class="form-control form-control-sm"></label>{% endif %}
+          <label>Reason <input type="text" name="note" maxlength="500" value="{{ o.reason }}" required class="form-control form-control-sm"></label>
+          <button type="submit" class="sm-btn sm-btn-primary">Save</button>
         </details></form></td>
       <td><details><summary>{{ history[o.id]|length }} change{{ "" if history[o.id]|length == 1 else "s" }}</summary>
         <ul>{% for e in history[o.id] %}<li>{{ e.at.strftime("%Y-%m-%d %H:%M") }} UTC: {{ e.action }}
-          {%- if e.state.amount %} ({{ "%g"|format(e.state.amount) }}){% endif %}{% if e.note %}. {{ e.note }}{% endif %}</li>{% endfor %}</ul>
+          {%- if e.state.amount %} ({{ "%g"|format(e.state.amount) }}){% else %} ({{ e.state.start_date }} to {{ e.state.end_date }}){% endif %}{% if e.note %}. {{ e.note }}{% endif %}</li>{% endfor %}</ul>
         </details></td></tr>
   {% endfor %}
   </tbody>

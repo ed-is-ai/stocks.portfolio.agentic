@@ -22,6 +22,7 @@ from app.repositories.price_checks_repo import (
 )
 from app.services.price_checks import (
     add_fix,
+    edit_override,
     open_repository,
     start_checks,
     switch_override,
@@ -59,11 +60,6 @@ def _history(repo: PriceChecksRepository) -> dict[int, list[AuditEntry]]:
     return found
 
 
-def _why(history: list[AuditEntry]) -> str:
-    """Return the reason given last."""
-    return next((entry.note for entry in history if entry.note), "")
-
-
 def _render(
     request: Request,
     repo: PriceChecksRepository,
@@ -99,7 +95,6 @@ def _render(
             "status_labels": STATUS_LABELS,
             "overrides": overrides,
             "history": history,
-            "why": {key: _why(entries) for key, entries in history.items()},
             "sources": get_args(Source),
             "error": error,
         },
@@ -161,10 +156,12 @@ def decide_price_finding(
         repo.reopen(finding)
     else:
         first, last = start or finding.start_date, end or finding.end_date
-        if first > last:
-            error = f"{finding.ticker} was not saved: the first day is after the last."
-        else:
+        try:
+            if first > last:
+                raise ValueError("the first day is after the last")
             repo.decide(finding, verdict, first, last, note.strip())
+        except ValueError as problem:
+            error = f"{finding.ticker} was not saved: {problem}."
     return _render(request, repo, status, kind, page, error)
 
 
@@ -198,7 +195,7 @@ def fix_price_source(
         kind=fix_kind,
         amount=amount,
     )
-    error = _attempt(repo, ticker, lambda: add_fix(repo, fix, note.strip()))
+    error = _attempt(repo, ticker, lambda: add_fix(repo, fix, note))
     return _render(request, repo, status, kind, page, error)
 
 
@@ -221,7 +218,31 @@ def switch_price_override(
     error = _attempt(
         repo,
         "The override",
-        lambda: switch_override(repo, override_id, enabled, note.strip()),
+        lambda: switch_override(repo, override_id, enabled, note),
+    )
+    return _render(request, repo, status, kind, page, error)
+
+
+@router.post(
+    "/data-quality/prices/override/edit",
+    response_class=HTMLResponse,
+    dependencies=[Depends(require_local_or_token)],
+)
+def edit_price_override(
+    request: Request,
+    repo: RepoDep,
+    override_id: Annotated[int, Form(ge=1)],
+    start: Annotated[date | None, Form()] = None,
+    end: Annotated[date | None, Form()] = None,
+    note: Annotated[str, Form(max_length=500)] = "",
+    status: Status = "open",
+    kind: KindFilter = "all",
+    page: Annotated[int, Query(ge=1)] = 1,
+) -> HTMLResponse:
+    """Change one override's reason and, for left-out dates, its start and end."""
+    dates = None if start is None or end is None else (start, end)
+    error = _attempt(
+        repo, "The override", lambda: edit_override(repo, override_id, note, dates)
     )
     return _render(request, repo, status, kind, page, error)
 
@@ -257,14 +278,13 @@ def left_out_prices(repo: RepoDep) -> JSONResponse:
     Each row is ``[security_id, ticker, from, until, reason]``; ``until`` is
     the first day the prices may be used again.
     """
-    history = _history(repo)
     rows = [
         [
             o.security_id,
             o.ticker,
             o.start_date.isoformat(),
             (o.end_date + timedelta(days=1)).isoformat(),
-            _why(history.get(o.id, [])) or "Left out",
+            o.reason or "Left out",
         ]
         for o in repo.overrides()
         if o.enabled and o.kind == "leave_out"
