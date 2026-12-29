@@ -42,6 +42,17 @@
           </ul>
         </details>{% endif %}
       </dd>
+      {% if left_out %}
+      <dt class="col-sm-3">Left-out dates</dt>
+      <dd class="col-sm-9">
+        <details>
+          <summary>{{ left_out|length }} range{{ '' if left_out|length == 1 else 's' }} of past prices not used</summary>
+          <ul class="mb-0 ps-3">
+            {% for label, start, end in left_out %}<li>{{ label }}: {{ start }} to {{ end }}</li>{% endfor %}
+          </ul>
+        </details>
+      </dd>
+      {% endif %}
       <dt class="col-sm-3">Parameters</dt>
       <dd class="col-sm-9">{%- if tuning_parameters is none -%}(defaults)
         {%- else -%}{% for key, value in tuning_parameters|dictsort %}{{ key }}={{ value }}{% if not loop.last %}, {% endif %}{% else %}(universe selection only){% endfor %}

@@ -66,6 +66,7 @@ _SKIP_REASON_TEXT: dict[SkipReasonCode, str] = {
     SkipReasonCode.FILL_BEYOND_END: "Fill beyond run end",
     SkipReasonCode.MAX_CONCURRENT_POSITIONS: "Position limit reached",
     SkipReasonCode.SECURITY_EXITED: "Security exited",
+    SkipReasonCode.PRICES_LEFT_OUT: "Prices left out",
 }
 
 _EXECUTED_FILL_KINDS = frozenset({"entry_fill", "exit_fill"})
@@ -890,10 +891,11 @@ def _trade_log_row(
     if isinstance(event, TerminalSettlementEventV1):
         price = _money(event.settlement_price_native, event.currency)
         basis = event.price_basis.replace("_", " ")
+        left_out = event.exit_type == "left_out"
         return TradeLogRowV1(
             sequence=event.sequence,
             kind=event.kind,
-            kind_label=kind_label,
+            kind_label="Sold: prices left out" if left_out else kind_label,
             security_id=event.security_id,
             security_label=resolve_security_label(event.security_id, identities),
             date=event.session.isoformat(),
@@ -902,7 +904,10 @@ def _trade_log_row(
             pnl=_money(event.realized_pnl_base, base_currency),
             rule_id="—",
             detail=(
-                f"Exit settled at {price} ({basis}) — {event.exit_type} "
+                f"Not a strategy sale: sold at {price}, the last close before "
+                f"its prices are left out from {event.exit_session.isoformat()}"
+                if left_out
+                else f"Exit settled at {price} ({basis}) — {event.exit_type} "
                 f"on {event.exit_session.isoformat()}"
             ),
         )

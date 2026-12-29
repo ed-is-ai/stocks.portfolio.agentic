@@ -165,12 +165,12 @@
   </tbody>
 </table>
 </div>
-<p class="dq-note">These correct the comparison only. The stored prices are unchanged, and backtests do not use them yet.</p>
+<p class="dq-note">These correct the comparison only. The stored prices are unchanged, and backtests do not use these splits and payouts yet.</p>
 {% endif %}
 
 {% if status_counts["exclude"] %}
 <p class="dq-note"><a href="/data-quality/prices/left-out.json" download>Download the left-out dates</a>
-  for the research replays. Backtests run in the app do not use this list yet.</p>
+  for the research replays. New backtests skip these dates; saved results do not change.</p>
 {% endif %}
 {% endif %}
 </div>

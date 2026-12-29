@@ -213,6 +213,28 @@ class TerminalExitV1(_RunInputModel):
     source_digest: Digest
 
 
+class LeftOutDatesV1(_RunInputModel):
+    """One pinned range of a security's prices the user left out (gh-151).
+
+    Nothing is bought from ``start`` through ``end``; a position held when it
+    begins is sold at the last close before ``start``.
+    """
+
+    security_id: NonEmpty
+    start: date
+    end: date
+
+    @model_validator(mode="after")
+    def _ordered(self) -> "LeftOutDatesV1":
+        if self.start > self.end:
+            raise ValueError("left-out dates must not end before they start")
+        return self
+
+    def digest(self) -> str:
+        """Identify this range as the source of a forced sale."""
+        return manifest_digest(self.model_dump(mode="json"))
+
+
 class RunInputManifestV1(_RunInputModel):
     """One Backtest Run's complete, canonically pinned replay identity.
 
@@ -263,6 +285,9 @@ class RunInputManifestV1(_RunInputModel):
     #: canonical payload when empty so earlier digests are unchanged.
     terminal_exits: tuple[TerminalExitV1, ...] = ()
 
+    #: Pinned left-out dates (gh-151), likewise omitted when empty.
+    left_out_dates: tuple[LeftOutDatesV1, ...] = ()
+
     @field_validator("detector_source_digests")
     @classmethod
     def _exact_detector_set(
@@ -307,6 +332,18 @@ class RunInputManifestV1(_RunInputModel):
             raise ValueError("terminal_exits must name pinned securities")
         return self
 
+    @model_validator(mode="after")
+    def _left_out_dates_of_pinned_securities(self) -> "RunInputManifestV1":
+        ranges = sorted(self.left_out_dates, key=lambda x: (x.security_id, x.start))
+        if not {x.security_id for x in ranges} <= {
+            item.security_id for item in self.securities
+        }:
+            raise ValueError("left_out_dates must name pinned securities")
+        for before, after in zip(ranges, ranges[1:]):
+            if before.security_id == after.security_id and before.end >= after.start:
+                raise ValueError("left_out_dates must not overlap")
+        return self
+
     def canonical_payload(self) -> dict[str, object]:
         """Return the flat, sorted mapping every digest is computed over.
 
@@ -324,6 +361,7 @@ class RunInputManifestV1(_RunInputModel):
                 "securities",
                 "starting_capital",
                 "terminal_exits",
+                "left_out_dates",
             },
         )
         payload["detector_source_digests"] = [
@@ -341,6 +379,13 @@ class RunInputManifestV1(_RunInputModel):
             payload["terminal_exits"] = [
                 item.model_dump(mode="json")
                 for item in sorted(self.terminal_exits, key=lambda x: x.security_id)
+            ]
+        if self.left_out_dates:
+            payload["left_out_dates"] = [
+                item.model_dump(mode="json")
+                for item in sorted(
+                    self.left_out_dates, key=lambda x: (x.security_id, x.start)
+                )
             ]
         return payload
 
@@ -713,6 +758,7 @@ def build_run_input_manifest(
     starting_capital: Decimal,
     securities: tuple[PinnedSecurityEvidenceV1, ...],
     terminal_exits: tuple[TerminalExitV1, ...] = (),
+    left_out_dates: tuple[LeftOutDatesV1, ...] = (),
 ) -> RunInputManifestV1:
     """Resolve, verify, and canonically bind one Run's complete input identity.
 
@@ -826,6 +872,7 @@ def build_run_input_manifest(
         base_currency=base_currency,
         starting_capital=starting_capital,
         terminal_exits=terminal_exits,
+        left_out_dates=left_out_dates,
     )
 
 
@@ -833,6 +880,7 @@ __all__ = [
     "DetectorSourceDigestV1",
     "ENGINE_VERSION",
     "LEDGER_ACTION_METRICS_POLICY_VERSION",
+    "LeftOutDatesV1",
     "PROTOCOL_SCHEMA_VERSION",
     "PinnedSecurityEvidenceV1",
     "RUN_INPUT_MANIFEST_VERSION",
