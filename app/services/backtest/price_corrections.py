@@ -59,37 +59,48 @@ def resolve(access: HistoricalEvidenceReadHandle, fix: PriceFix) -> PriceCorrect
     )
 
 
+def _factor(item: PriceCorrectionV1) -> float:
+    """What stored prices and dividends before a split must be multiplied by."""
+    return float(item.amount) if item.counted_twice else 1 / float(item.amount)
+
+
 def _with_action(
-    actions: tuple[Mapping[str, object], ...], item: PriceCorrectionV1
+    actions: tuple[Mapping[str, object], ...], item: PriceCorrectionV1, value: float
 ) -> tuple[Mapping[str, object], ...]:
     """Put one correction among stored actions; a payout adds to a dividend."""
     key = (item.session.isoformat(), _ACTION[item.kind])
-    value = float(item.amount)
     kept = []
     for action in actions:
-        if (str(action["session"]), str(action["action_type"])) != key:
-            kept.append(action)
-        elif item.kind == "payout":
-            value += _number(action["value"])
+        if (str(action["session"]), str(action["action_type"])) == key:
+            if item.kind == "payout":
+                value += _number(action["value"])
+            continue
+        if (
+            item.kind == "split"
+            and action["action_type"] == "dividend"
+            and str(action["session"]) < key[0]
+        ):
+            scaled = (_number(action["value"]) * _factor(item)).hex()
+            action = {**action, "value": scaled}
+        kept.append(action)
     kept.append({"session": key[0], "action_type": key[1], "value": value.hex()})
     return tuple(sorted(kept, key=lambda a: (str(a["session"]), str(a["action_type"]))))
 
 
 def _corrected_row(
-    row: Mapping[str, object], item: PriceCorrectionV1
+    row: Mapping[str, object], item: PriceCorrectionV1, value: float
 ) -> Mapping[str, object]:
     day, column = item.session.isoformat(), _ROW_COLUMN[item.kind]
     if str(row["session"]) == day and column in row:
         already = _number(row[column]) if item.kind == "payout" else 0.0
-        return {**row, column: (already + float(item.amount)).hex()}
+        return {**row, column: (already + value).hex()}
     if item.kind == "payout" or str(row["session"]) >= day:
         return row
-    # Stored prices before a split are already divided by it, volumes are not.
-    ratio = float(item.amount)
-    factor = ratio if item.counted_twice else 1 / ratio
+    # Stored prices and dividends before a split are already divided by it;
+    # volumes are not.
     scaled = {
-        name: (_number(row[name]) * factor).hex()
-        for name in _PRICES
+        name: (_number(row[name]) * _factor(item)).hex()
+        for name in (*_PRICES, "dividends")
         if name in row and row[name] is not None
     }
     return {**row, **scaled}
@@ -100,9 +111,17 @@ def correct(
 ) -> BoundedHistoricalEvidence:
     """Return ``evidence`` as if it had been stored with ``corrections``."""
     rows, actions = evidence.rows, evidence.actions
-    for item in corrections:
+    # Splits first: a payout is stored divided by every split after it.
+    for item in sorted(corrections, key=lambda x: (x.kind != "split", x.session)):
+        day, value = item.session.isoformat(), float(item.amount)
+        if item.kind == "payout":
+            value /= math.prod(
+                _number(a["value"])
+                for a in actions
+                if a["action_type"] == "split" and str(a["session"]) > day
+            )
         # Reads include every later split, so prices can be put back as traded.
-        if rows and str(rows[0]["session"]) <= item.session.isoformat():
-            actions = _with_action(actions, item)
-        rows = tuple(_corrected_row(row, item) for row in rows)
+        if rows and str(rows[0]["session"]) <= day:
+            actions = _with_action(actions, item, value)
+        rows = tuple(_corrected_row(row, item, value) for row in rows)
     return replace(evidence, rows=rows, actions=actions)

@@ -528,22 +528,34 @@ class HistoricalEvidenceReadHandle:
         return None if row is None or row.session != session_date else row
 
     def actions_on(self, session_date: "date") -> "tuple[CorporateAction, ...]":
-        """Return one day's splits and dividends, corrections included."""
-        self._ensure_open()
-        if any(item.session == session_date for item in self.corrections):
-            from app.services.backtest.market_planes import CorporateAction
+        """Return one day's splits and dividends, corrections included.
 
-            read = self.bounded(through=session_date, limit=1)
-            return tuple(
+        Dividends are per share as paid that day, not as stored.
+        """
+        stored = self._stored_actions_on(session_date)
+        if not any(item.action_type == "dividend" for item in stored) and not any(
+            item.session == session_date for item in self.corrections
+        ):
+            return stored
+        from app.services.backtest.corporate_actions import actions_as_paid
+        from app.services.backtest.market_planes import CorporateAction
+
+        # One row is enough: its actions run to the end of the evidence.
+        return actions_as_paid(
+            (
                 CorporateAction(
-                    session=session_date,
+                    session=date.fromisoformat(str(action["session"])),
                     action_type=str(action["action_type"]),
                     value=self._repository._provider_decimal(action["value"]),
                     evidence_revision=self.data_revision,
                 )
-                for action in read.actions
-                if str(action["session"]) == session_date.isoformat()
-            )
+                for action in self.bounded(through=session_date, limit=1).actions
+            ),
+            session_date,
+        )
+
+    def _stored_actions_on(self, session_date: "date") -> "tuple[CorporateAction, ...]":
+        self._ensure_open()
         if self.format == "v1":
             assert self._evidence is not None
             from app.services.backtest.market_planes import CorporateAction

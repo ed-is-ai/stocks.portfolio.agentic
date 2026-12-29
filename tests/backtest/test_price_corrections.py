@@ -6,6 +6,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TypeGuard
 
 import pandas as pd
 import pytest
@@ -20,6 +21,7 @@ from app.repositories.backtest_repo import (
 )
 from app.repositories.historical_price_repo import HistoricalPriceRepository
 from app.repositories.price_checks_repo import PriceChecksRepository, PriceFix
+from app.services.backtest.backtest_engine import DividendAppliedEventV1
 from app.services.backtest.historical_price_evidence import (
     HistoricalEvidenceRequest,
     YFinanceHistoricalEvidenceAdapter,
@@ -36,7 +38,7 @@ STOCK = worker_tests.SECURITY_ID
 SESSIONS = worker_tests.TradingCalendar().sessions_in_range(
     "XNYS", date(2026, 6, 1), date(2026, 7, 1)
 )
-DAY = SESSIONS[8]
+EARLY, DAY, LATE = SESSIONS[4], SESSIONS[8], SESSIONS[12]
 
 
 def _commit(
@@ -45,15 +47,22 @@ def _commit(
     *,
     split: float = 0.0,
     dividend: float = 0.0,
+    early: float = 0.0,
+    late: float = 0.0,
 ) -> str:
-    """Store a stock at ``before`` until DAY and 60 from then on."""
+    """Store a stock at ``before`` until DAY and 60 from then on.
+
+    ``early`` is a dividend before DAY and ``late`` a split after it.
+    """
+    paid = {EARLY: early, DAY: dividend}
+    ratios = {DAY: split, LATE: late}
     close = [before if day < DAY else 60.0 for day in SESSIONS]
     frame = pd.DataFrame(
         {
             **dict.fromkeys(("Open", "High", "Low", "Close", "Adj Close"), close),
             "Volume": 1_000.0,
-            "Dividends": [dividend if day == DAY else 0.0 for day in SESSIONS],
-            "Stock Splits": [split if day == DAY else 0.0 for day in SESSIONS],
+            "Dividends": [paid.get(day, 0.0) for day in SESSIONS],
+            "Stock Splits": [ratios.get(day, 0.0) for day in SESSIONS],
         },
         index=pd.DatetimeIndex([str(d) for d in SESSIONS], tz="America/New_York"),
     )
@@ -91,6 +100,10 @@ def _fix(revision: str, **changes: object) -> PriceFix:
     return PriceFix.model_validate(values | changes)
 
 
+def _is_dividend(event: object) -> TypeGuard[DividendAppliedEventV1]:
+    return isinstance(event, DividendAppliedEventV1)
+
+
 def _run(
     folder: Path,
     prices: HistoricalPriceRepository,
@@ -122,6 +135,19 @@ def _run(
         ((30.0, {"split": 2.0}), (60.0, {"split": 2.0}), {}),
         ((30.0, {}), (60.0, {"split": 2.0}), {}),
         ((120.0, {"split": 2.0}), (60.0, {"split": 2.0}), {}),
+        # The same, with a $1 dividend paid earlier on the shares of that day.
+        ((120.0, {"early": 1.0}), (60.0, {"split": 2.0, "early": 0.5}), {}),
+        (
+            (30.0, {"split": 2.0, "early": 0.25}),
+            (60.0, {"split": 2.0, "early": 0.5}),
+            {},
+        ),
+        # A $10 payout before a later 4-for-1 split is stored as $2.50.
+        (
+            (70.0, {"late": 4.0}),
+            (70.0, {"late": 4.0, "dividend": 2.5}),
+            {"kind": "payout", "amount": 10.0},
+        ),
         # A $10 payout, alone and on the day of an ordinary dividend.
         ((70.0, {}), (70.0, {"dividend": 10.0}), {"kind": "payout", "amount": 10.0}),
         (
@@ -170,8 +196,15 @@ def test_a_corrected_run_equals_one_with_the_right_prices(
     ]
     kinds = [e.kind for e in corrected.events]
     assert kinds == [e.kind for e in expected.events]
-    applied = "split_applied" if item.kind == "split" else "dividend_applied"
-    assert kinds.count(applied) == 1
+    if item.kind == "split":
+        assert kinds.count("split_applied") == 1
+        assert [e.per_share_amount for e in corrected.events if _is_dividend(e)] == [
+            Decimal(1)
+        ] * kinds.count("dividend_applied")
+    else:
+        (credit,) = [e for e in corrected.events if _is_dividend(e)]
+        paid_already = Decimal(str(wrong[1].get("dividend", 0)))
+        assert credit.per_share_amount == 10 + paid_already
     assert corrected.price_corrections == (item,)
     assert prices.get(bad) == stored
 

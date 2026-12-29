@@ -57,6 +57,7 @@ from typing import Any, Literal, MutableMapping, Protocol, cast
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 
 from app.services.backtest.corporate_actions import (
+    actions_as_paid,
     PositionState,
     apply_dividend_cash,
     apply_split,
@@ -1117,10 +1118,9 @@ class _Engine:
         if context.access is not None:
             return context.access.actions_on(session)
         assert context.plane is not None
-        return tuple(
-            action
-            for action in context.plane.actions_as_of(session)
-            if action.session == session
+        plane = context.plane
+        return actions_as_paid(
+            plane.actions_as_of(plane.end - timedelta(days=1)), session
         )
 
     def _convert(
