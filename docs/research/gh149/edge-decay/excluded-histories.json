@@ -1,0 +1,177 @@
+[
+ [
+  "9bb1fe56-a25f-4fc6-ba82-e962a1272173",
+  "BBT",
+  "1999-01-01",
+  "2099-01-01",
+  "ticker reused"
+ ],
+ [
+  "e97eeff3-5939-489b-a2c8-011e930aa601",
+  "CCU",
+  "1999-01-01",
+  "2099-01-01",
+  "ticker reused"
+ ],
+ [
+  "4ae057af-2a9e-4993-a4d5-6b44e3e889a3",
+  "CNC",
+  "1999-01-01",
+  "2002-07-26",
+  "Centene, not Conseco"
+ ],
+ [
+  "da1898bd-db94-4bc8-8981-c27a3918cf61",
+  "CPWR",
+  "1999-01-01",
+  "2099-01-01",
+  "no usable volume"
+ ],
+ [
+  "0a00f833-3432-4aa9-8e4f-11510f24a94f",
+  "EP",
+  "1999-01-01",
+  "2099-01-01",
+  "no usable volume"
+ ],
+ [
+  "a3ccceb9-2d40-4d1e-827c-e043ee9681b5",
+  "GENZ",
+  "1999-01-01",
+  "2099-01-01",
+  "ticker reused"
+ ],
+ [
+  "f3d51916-e839-43d5-b0a0-c214eff840fb",
+  "KG",
+  "1999-01-01",
+  "2099-01-01",
+  "ticker reused"
+ ],
+ [
+  "7e930235-9fa4-45c0-8668-65781832f2d7",
+  "LSI",
+  "1999-01-01",
+  "2099-01-01",
+  "Life Storage, not LSI Logic"
+ ],
+ [
+  "6d16759c-a538-4d94-8df9-35fe82d57642",
+  "MIL",
+  "1999-01-01",
+  "2099-01-01",
+  "ticker reused"
+ ],
+ [
+  "959e759d-c8d0-4b79-abde-84bc0f815a78",
+  "PARA",
+  "1999-01-01",
+  "2099-01-01",
+  "ticker reused"
+ ],
+ [
+  "8739f3b5-f5c2-44e0-aa8f-bd7c06a94cdc",
+  "WEN",
+  "1999-01-01",
+  "2008-10-01",
+  "Triarc history before the 2008 merger"
+ ],
+ [
+  "eod-SLR",
+  "SLR",
+  "1999-01-01",
+  "2099-01-01",
+  "stale prices"
+ ],
+ [
+  "early-SLR",
+  "SLR",
+  "1999-01-01",
+  "2099-01-01",
+  "stale prices"
+ ],
+ [
+  "eod-SXCL",
+  "SXCL",
+  "1999-01-01",
+  "2099-01-01",
+  "stale prices"
+ ],
+ [
+  "early-SXCL",
+  "SXCL",
+  "1999-01-01",
+  "2099-01-01",
+  "stale prices"
+ ],
+ [
+  "early-AYE",
+  "AYE",
+  "1999-01-01",
+  "2099-01-01",
+  "stale prices"
+ ],
+ [
+  "eod-KMG",
+  "KMG",
+  "1999-01-01",
+  "2099-01-01",
+  "KMG Chemicals, not Kerr-McGee"
+ ],
+ [
+  "eod-CIN",
+  "CIN",
+  "1999-01-01",
+  "2099-01-01",
+  "stale prices, implausible level"
+ ],
+ [
+  "early-CIN",
+  "CIN",
+  "1999-01-01",
+  "2099-01-01",
+  "stale prices, implausible level"
+ ],
+ [
+  "eod-PBG",
+  "PBG",
+  "1999-01-01",
+  "2099-01-01",
+  "not Pepsi Bottling prices"
+ ],
+ [
+  "early-WEN",
+  "WEN",
+  "1999-01-01",
+  "2099-01-01",
+  "Triarc history before the 2008 merger"
+ ],
+ [
+  "bfa07d49-4162-4ab4-8b47-3adc054b187d",
+  "CB",
+  "1999-01-01",
+  "2010-07-15",
+  "ACE prices before ACE joined the index"
+ ],
+ [
+  "5ec4d6a0-c9d2-49f5-a821-86b19f1fb957",
+  "GAS",
+  "1999-01-01",
+  "2011-12-13",
+  "AGL Resources, not Nicor"
+ ],
+ [
+  "9507e829-bff8-4ed0-bf22-27ce569cd073",
+  "PLD",
+  "1999-01-01",
+  "2011-06-03",
+  "AMB Property, not the old ProLogis"
+ ],
+ [
+  "1d6d993a-b2c7-4490-b9f0-fc141ddce38a",
+  "IR",
+  "1999-01-01",
+  "2020-03-03",
+  "Gardner Denver, not Ingersoll-Rand"
+ ]
+]
