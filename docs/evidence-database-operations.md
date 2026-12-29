@@ -56,8 +56,13 @@ averages worked out after it ends.
 Each flag shows the closes and returns of every source side by side. When one
 source misses a split or payout, or counts a split twice, enter it on the flag
 and name that source: the stock is checked again at once. These entries are
-kept in `price_fixes`, belong to one price revision like decisions do, change no
-stored price, and are not used by backtests yet.
+kept in `price_fixes`, belong to one price revision like decisions do and change
+no stored price. A new app backtest uses the entries for the app's own prices:
+it pins them in its run record and corrects each price read, so holdings,
+dividends and averages all follow. Entries for EODHD or WIKI only correct the
+comparison. Runs with different entries are not comparable. The prepared monthly
+scans were worked out from the stored prices, so an added split does not change
+them.
 
 The checks compare tickers, not company names, so a wrong company whose prices
 start in time, trade normally and match the second source is not flagged.

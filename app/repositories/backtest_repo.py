@@ -128,7 +128,10 @@ if TYPE_CHECKING:
         TradeLogEvent,
     )
     from app.services.backtest.metrics import BacktestMetricsV1, MetricAvailabilityV1
-    from app.services.backtest.run_input_manifest import LeftOutDatesV1
+    from app.services.backtest.run_input_manifest import (
+        LeftOutDatesV1,
+        PriceCorrectionV1,
+    )
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 logger = logging.getLogger(__name__)
@@ -1506,7 +1509,7 @@ reads as unverified until the Result is opened or the startup backfill runs.
 ``tests/backtest/test_backtest_repo_comparison.py`` pins the verification
 source to :data:`RESULT_VERIFIER_SOURCE_DIGEST` as a reminder."""
 RESULT_VERIFIER_SOURCE_DIGEST = (
-    "654b84a47ce1674a4760d07df571e8fb88cd12f78ae251f36c6dca85171463e0"
+    "3c7e9d3783562878166500e64da5473cf29f1ce041406c236abafdcb99621371"
 )
 """sha256 of the verification source that :data:`RESULT_VERIFIER_VERSION`
 versions; update it together with a version bump (drift-guard test)."""
@@ -1647,6 +1650,7 @@ class _StrategyRunRow:
     source_preparation_job_id: str | None
     regime_benchmark: "RegimeBenchmarkPinV1 | None" = None
     left_out_dates: "tuple[LeftOutDatesV1, ...]" = ()
+    price_corrections: "tuple[PriceCorrectionV1, ...]" = ()
 
 
 @dataclass(frozen=True)
@@ -1767,6 +1771,7 @@ class BacktestResultV1:
     source_preparation_job_id: str | None = None
     regime_benchmark: "RegimeBenchmarkPinV1 | None" = None
     left_out_dates: "tuple[LeftOutDatesV1, ...]" = ()
+    price_corrections: "tuple[PriceCorrectionV1, ...]" = ()
     initial_entry_selection: InitialEntrySelectionV1 | None = None
     candidate_audit_summary: BacktestCandidateAuditSummaryV1 | None = None
 
@@ -1806,6 +1811,7 @@ class BacktestResultSummaryV1:
     closed_trade_count: int = 0
     equity_point_count: int = 0
     left_out_dates: "tuple[LeftOutDatesV1, ...]" = ()
+    price_corrections: "tuple[PriceCorrectionV1, ...]" = ()
 
 
 @dataclass(frozen=True)
@@ -5467,6 +5473,7 @@ class BacktestRepository:
             source_preparation_job_id=run.source_preparation_job_id,
             regime_benchmark=run.regime_benchmark,
             left_out_dates=run.left_out_dates,
+            price_corrections=run.price_corrections,
             metrics=metrics,
             metric_availability=_summary_availability(metrics),
             completed_at=completed_at,
@@ -5715,6 +5722,12 @@ class BacktestRepository:
                 False,
                 ComparisonIneligibleReason.EVIDENCE_DIGEST_MISMATCH,
                 "Backtests leave out different dates of past prices",
+            )
+        if set(left_result.price_corrections) != set(right_result.price_corrections):
+            return ComparisonEligibilityV1(
+                False,
+                ComparisonIneligibleReason.EVIDENCE_DIGEST_MISMATCH,
+                "Backtests use different added splits or payouts",
             )
         return self._compare_eligible_results(left_result, right_result)
 
@@ -8221,6 +8234,7 @@ class BacktestRepository:
             source_preparation_job_id=strategy_run.source_preparation_job_id,
             regime_benchmark=strategy_run.regime_benchmark,
             left_out_dates=strategy_run.left_out_dates,
+            price_corrections=strategy_run.price_corrections,
             initial_entry_selection=initial_entry_selection,
             candidate_audit_summary=candidate_audit_summary,
         )
@@ -8564,6 +8578,7 @@ class BacktestRepository:
             if str(row[13]) == "run_input_manifest.v3"
             else None,
             left_out_dates=() if parsed is None else parsed.left_out_dates,
+            price_corrections=() if parsed is None else parsed.price_corrections,
         )
 
     @staticmethod

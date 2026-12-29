@@ -74,10 +74,12 @@ from app.services.backtest.etf_universe import (
 from app.services.backtest.point_in_time_membership import (
     POINT_IN_TIME_POLICY_VERSION,
 )
+from app.services.backtest.price_corrections import resolve as resolve_correction
 from app.services.backtest.reconstruction_roster import CapturedRosterV1
 from app.services.backtest.run_input_manifest import (
     LeftOutDatesV1,
     PinnedSecurityEvidenceV1,
+    PriceCorrectionV1,
     RunInputManifestError,
     SettlingExitType,
     TerminalExitV1,
@@ -307,6 +309,39 @@ def pinned_left_out_dates(
             start, end = previous.start, max(previous.end, end)
         joined.append(LeftOutDatesV1(security_id=security_id, start=start, end=end))
     return tuple(joined)
+
+
+def pinned_price_corrections(
+    prices: HistoricalPriceRepository,
+    securities: tuple[PinnedSecurityEvidenceV1, ...],
+    start_month: str,
+    end_month: str,
+) -> tuple[PriceCorrectionV1, ...]:
+    """Pin the splits and payouts the user added to the app's prices (gh-151).
+
+    Entries for another source, or for prices since replaced, do not apply.
+    Splits before the run still count: they change the history it looks back on.
+    """
+    if not PRICE_CHECKS_DB.exists():
+        return ()
+    first = _month_start(start_month)
+    after = _month_after(end_month)
+    pinned = {(item.security_id, item.price_revision) for item in securities}
+    found: list[PriceCorrectionV1] = []
+    for fix in open_repository().fixes():
+        if (
+            fix.source != "App"
+            or (fix.security_id, fix.data_revision) not in pinned
+            or fix.day >= after
+            or (fix.kind == "payout" and fix.day < first)
+        ):
+            continue
+        access = prices.open_read(fix.data_revision)
+        try:
+            found.append(resolve_correction(access, fix))
+        finally:
+            access.close()
+    return tuple(found)
 
 
 @dataclass(frozen=True)
@@ -719,6 +754,12 @@ class BacktestLaunchService:
                 terminal_exits=terminal_exits,
                 left_out_dates=pinned_left_out_dates(
                     tuple(item.security_id for item in securities),
+                    command.start_month,
+                    command.end_month,
+                ),
+                price_corrections=pinned_price_corrections(
+                    self._historical_price_repo,
+                    securities,
                     command.start_month,
                     command.end_month,
                 ),

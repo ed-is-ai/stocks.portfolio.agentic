@@ -235,6 +235,19 @@ class LeftOutDatesV1(_RunInputModel):
         return manifest_digest(self.model_dump(mode="json"))
 
 
+class PriceCorrectionV1(_RunInputModel):
+    """One pinned split or payout the user added to a security (gh-151)."""
+
+    security_id: NonEmpty
+    #: The first session priced after it.
+    session: date
+    kind: Literal["split", "payout"]
+    #: New shares per old share, or native currency per share.
+    amount: Annotated[Decimal, Field(gt=0, allow_inf_nan=False)]
+    #: The stored prices before the split are divided by it twice, not never.
+    counted_twice: bool = False
+
+
 class RunInputManifestV1(_RunInputModel):
     """One Backtest Run's complete, canonically pinned replay identity.
 
@@ -287,6 +300,9 @@ class RunInputManifestV1(_RunInputModel):
 
     #: Pinned left-out dates (gh-151), likewise omitted when empty.
     left_out_dates: tuple[LeftOutDatesV1, ...] = ()
+
+    #: Pinned splits and payouts the user added, likewise omitted when empty.
+    price_corrections: tuple[PriceCorrectionV1, ...] = ()
 
     @field_validator("detector_source_digests")
     @classmethod
@@ -344,6 +360,15 @@ class RunInputManifestV1(_RunInputModel):
                 raise ValueError("left_out_dates must not overlap")
         return self
 
+    @model_validator(mode="after")
+    def _price_corrections_of_pinned_securities(self) -> "RunInputManifestV1":
+        keys = [(x.security_id, x.session, x.kind) for x in self.price_corrections]
+        if not {key[0] for key in keys} <= {x.security_id for x in self.securities}:
+            raise ValueError("price_corrections must name pinned securities")
+        if len(set(keys)) != len(keys):
+            raise ValueError("price_corrections must be unique")
+        return self
+
     def canonical_payload(self) -> dict[str, object]:
         """Return the flat, sorted mapping every digest is computed over.
 
@@ -362,6 +387,7 @@ class RunInputManifestV1(_RunInputModel):
                 "starting_capital",
                 "terminal_exits",
                 "left_out_dates",
+                "price_corrections",
             },
         )
         payload["detector_source_digests"] = [
@@ -385,6 +411,14 @@ class RunInputManifestV1(_RunInputModel):
                 item.model_dump(mode="json")
                 for item in sorted(
                     self.left_out_dates, key=lambda x: (x.security_id, x.start)
+                )
+            ]
+        if self.price_corrections:
+            payload["price_corrections"] = [
+                item.model_dump(mode="json")
+                for item in sorted(
+                    self.price_corrections,
+                    key=lambda x: (x.security_id, x.session, x.kind),
                 )
             ]
         return payload
@@ -759,6 +793,7 @@ def build_run_input_manifest(
     securities: tuple[PinnedSecurityEvidenceV1, ...],
     terminal_exits: tuple[TerminalExitV1, ...] = (),
     left_out_dates: tuple[LeftOutDatesV1, ...] = (),
+    price_corrections: tuple[PriceCorrectionV1, ...] = (),
 ) -> RunInputManifestV1:
     """Resolve, verify, and canonically bind one Run's complete input identity.
 
@@ -873,6 +908,7 @@ def build_run_input_manifest(
         starting_capital=starting_capital,
         terminal_exits=terminal_exits,
         left_out_dates=left_out_dates,
+        price_corrections=price_corrections,
     )
 
 
@@ -883,6 +919,7 @@ __all__ = [
     "LeftOutDatesV1",
     "PROTOCOL_SCHEMA_VERSION",
     "PinnedSecurityEvidenceV1",
+    "PriceCorrectionV1",
     "RUN_INPUT_MANIFEST_VERSION",
     "RUN_INPUT_MANIFEST_V2_VERSION",
     "RunInputManifestError",

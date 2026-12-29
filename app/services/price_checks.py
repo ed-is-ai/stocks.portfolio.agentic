@@ -44,6 +44,7 @@ from app.repositories.price_checks_repo import (
     Source,
     SourcePrices,
 )
+from app.services.backtest.price_corrections import resolve as resolve_correction
 from app.services.index_membership.coverage import read_only
 
 #: Prices before this are not used by any backtest.
@@ -632,6 +633,12 @@ def add_fix(repo: PriceChecksRepository, fix: PriceFix) -> None:
     if prices is None:
         raise ValueError(f"{fix.source} has no prices for {fix.ticker}")
     fix_prices(prices, fix)
+    if fix.source == "App":
+        access = _price_store().open_read(fix.data_revision)
+        try:
+            resolve_correction(access, fix)  # Backtests must be able to use it.
+        finally:
+            access.close()
     repo.add_fix(fix)
     _recheck(repo, member)
 
