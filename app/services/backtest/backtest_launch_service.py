@@ -277,7 +277,10 @@ def pinned_terminal_exits(
 def pinned_left_out_dates(
     security_ids: tuple[str, ...], start_month: str, end_month: str
 ) -> tuple[LeftOutDatesV1, ...]:
-    """Pin the dates the user left out on Data Quality > Past prices (gh-151).
+    """Pin the left-out dates that are turned on in Past prices (gh-151).
+
+    They come from the overrides, not the findings, so one keeps working when a
+    later price check no longer raises the finding it was made from.
 
     Ranges are cut to the run window and joined where they overlap, so equal
     effective choices give equal runs.
@@ -288,14 +291,13 @@ def pinned_left_out_dates(
     last = _month_after(end_month) - timedelta(days=1)
     wanted = set(security_ids)
     chosen = sorted(
-        (f.security_id, max(f.exclude_from, first), min(f.exclude_to, last))
-        for f in open_repository().findings()
-        if f.status == "exclude"
-        and f.security_id in wanted
-        and f.exclude_from is not None
-        and f.exclude_to is not None
-        and f.exclude_from <= last
-        and f.exclude_to >= first
+        (o.security_id, max(o.start_date, first), min(o.end_date, last))
+        for o in open_repository().overrides()
+        if o.enabled
+        and o.kind == "leave_out"
+        and o.security_id in wanted
+        and o.start_date <= last
+        and o.end_date >= first
     )
     joined: list[LeftOutDatesV1] = []
     for security_id, start, end in chosen:

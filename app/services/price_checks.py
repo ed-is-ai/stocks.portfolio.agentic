@@ -17,6 +17,7 @@ import sys
 from collections.abc import Callable, Iterable
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -41,6 +42,7 @@ from app.repositories.price_checks_repo import (
     PriceComparison,
     PriceFinding,
     PriceFix,
+    PriceOverride,
     Source,
     SourcePrices,
 )
@@ -617,12 +619,8 @@ def _read(member: Member, fixes: Fixes) -> tuple[Stock, Others]:
         return stock, _second_sources(wiki, stock, fixes)
 
 
-def add_fix(repo: PriceChecksRepository, fix: PriceFix) -> None:
-    """Save a split or payout and check the stock again.
-
-    Raises ``ValueError`` when it cannot apply to that source and day.
-    """
-    member = _member(fix.security_id)
+def _check_fix(member: Member, fix: PriceFix) -> None:
+    """Raise ``ValueError`` when a fix cannot apply to that source and day."""
     if member.data_revision != fix.data_revision:
         raise ValueError(f"{fix.ticker} has new prices; check prices again first")
     stock, others = _read(member, [])
@@ -636,15 +634,70 @@ def add_fix(repo: PriceChecksRepository, fix: PriceFix) -> None:
             resolve_correction(access, fix)  # Backtests must be able to use it.
         finally:
             access.close()
-    repo.add_fix(fix)
-    _recheck(repo, member)
 
 
-def remove_fix(repo: PriceChecksRepository, fix: PriceFix) -> None:
-    """Delete a split or payout and check the stock again."""
+def add_fix(repo: PriceChecksRepository, fix: PriceFix, reason: str) -> None:
+    """Save a split or payout and check the stock again.
+
+    Raises ``ValueError`` when it cannot apply or no reason is given.
+    """
     member = _member(fix.security_id)
-    repo.remove_fix(fix)
+    _check_fix(member, fix)
+    repo.add_fix(fix, reason)
     _recheck(repo, member)
+
+
+def _get(repo: PriceChecksRepository, override_id: int) -> PriceOverride:
+    for item in repo.overrides():
+        if item.id == override_id:
+            return item
+    raise ValueError("that override does not exist")
+
+
+def _current(security_id: str) -> Member | None:
+    """Return the stock as backtests use it now, if they still do."""
+    try:
+        return _member(security_id)
+    except ValueError:
+        return None
+
+
+def switch_override(
+    repo: PriceChecksRepository, override_id: int, enabled: bool, note: str
+) -> None:
+    """Turn an override on or off, and check the stock again if it needs it.
+
+    Raises ``ValueError`` when it does not exist, can no longer apply or no
+    reason is given.
+    """
+    item = _get(repo, override_id)
+    if item.fix is None:
+        repo.switch(override_id, enabled, note)
+        return
+    if enabled:
+        _check_fix(_member(item.security_id), item.fix)
+    repo.switch(override_id, enabled, note)
+    member = _current(item.security_id)
+    # One made for replaced prices changes nothing that needs checking.
+    if member is not None and member.data_revision == item.data_revision:
+        _recheck(repo, member)
+
+
+def edit_override(
+    repo: PriceChecksRepository,
+    override_id: int,
+    reason: str,
+    dates: tuple[date, date] | None = None,
+) -> None:
+    """Change an override's reason and, for left-out dates, its start and end.
+
+    Choosing the dates again also confirms them for the stock's current prices.
+    """
+    revision = None
+    if dates is not None:
+        member = _current(_get(repo, override_id).security_id)
+        revision = None if member is None else member.data_revision
+    repo.edit(override_id, reason, dates, revision)
 
 
 def _recheck(repo: PriceChecksRepository, member: Member) -> None:
@@ -679,7 +732,8 @@ def run_checks(repo: PriceChecksRepository) -> None:
             findings, compared = check_all(
                 stocks, exits, lambda stock: _second_sources(wiki, stock, fixes)
             )
-        repo.finish_run(findings, len(stocks), compared)
+        revisions = {m.security_id: m.data_revision for m in members}
+        repo.finish_run(findings, len(stocks), compared, revisions)
     except Exception as error:
         repo.fail_run(str(error) or type(error).__name__)
         raise

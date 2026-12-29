@@ -1,13 +1,16 @@
-"""Repository for ``price_checks.db``: past-price findings and decisions on them.
+"""Repository for ``price_checks.db``: past-price findings and price overrides.
 
-The price evidence itself is immutable and is never written here. A decision
-belongs to one price revision, so new prices for a stock reopen its findings.
+The price evidence itself is immutable and is never written here. A finding is
+a suspicion. An override is what the user decided to change; backtests read it
+directly, so it keeps working when its finding goes away. Overrides are turned
+off, never deleted, and every change is added to an audit that cannot be edited.
 """
 
 import json
 import sqlite3
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -18,9 +21,13 @@ Verdict = Literal["ok", "exclude"]
 Status = Literal["open", "ok", "exclude"]
 Source = Literal["App", "EODHD", "WIKI"]
 FixKind = Literal["split", "payout"]
+OverrideKind = Literal["leave_out", "split", "payout"]
 
 #: A run that has not reported progress for this long has died.
 STALE_AFTER = timedelta(minutes=5)
+
+#: Schema version: 1 keeps overrides apart from decisions, with an audit.
+_VERSION = 1
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS price_check_run (
@@ -56,18 +63,42 @@ CREATE TABLE IF NOT EXISTS price_decisions (
     end_date      TEXT NOT NULL,
     note          TEXT NOT NULL,
     decided_at    TEXT NOT NULL,
+    override_id   INTEGER REFERENCES price_overrides(id),
     PRIMARY KEY (security_id, kind, data_revision)
 );
-CREATE TABLE IF NOT EXISTS price_fixes (
+CREATE TABLE IF NOT EXISTS price_overrides (
+    id            INTEGER PRIMARY KEY,
     security_id   TEXT NOT NULL,
-    data_revision TEXT NOT NULL,
     ticker        TEXT NOT NULL,
+    data_revision TEXT NOT NULL,
+    kind          TEXT NOT NULL CHECK(kind IN ('leave_out', 'split', 'payout')),
     source        TEXT NOT NULL CHECK(source IN ('App', 'EODHD', 'WIKI')),
-    day           TEXT NOT NULL,
-    kind          TEXT NOT NULL CHECK(kind IN ('split', 'payout')),
-    amount        REAL NOT NULL CHECK(amount > 0),
-    PRIMARY KEY (security_id, data_revision, source, day, kind)
+    start_date    TEXT NOT NULL,
+    end_date      TEXT NOT NULL CHECK(end_date >= start_date),
+    reason        TEXT NOT NULL,
+    amount        REAL CHECK((kind = 'leave_out') = (amount IS NULL) AND amount > 0),
+    enabled       INTEGER NOT NULL CHECK(enabled IN (0, 1)),
+    outdated      INTEGER NOT NULL DEFAULT 0 CHECK(outdated IN (0, 1))
 );
+CREATE TABLE IF NOT EXISTS price_audit (
+    id          INTEGER PRIMARY KEY,
+    override_id INTEGER REFERENCES price_overrides(id),
+    at          TEXT NOT NULL,
+    ticker      TEXT NOT NULL,
+    action      TEXT NOT NULL,
+    note        TEXT NOT NULL,
+    state_json  TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS price_overrides_are_kept BEFORE DELETE
+ON price_overrides BEGIN
+    SELECT RAISE(ABORT, 'turn an override off instead of deleting it');
+END;
+CREATE TRIGGER IF NOT EXISTS price_audit_no_delete BEFORE DELETE ON price_audit BEGIN
+    SELECT RAISE(ABORT, 'the audit cannot be changed');
+END;
+CREATE TRIGGER IF NOT EXISTS price_audit_no_update BEFORE UPDATE ON price_audit BEGIN
+    SELECT RAISE(ABORT, 'the audit cannot be changed');
+END;
 """
 
 
@@ -108,6 +139,58 @@ class PriceFix(BaseModel):
     amount: float = Field(gt=0, le=1000, allow_inf_nan=False)
 
 
+class PriceOverride(BaseModel):
+    """One change the user made on top of the stored prices."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: int
+    security_id: str
+    ticker: str
+    #: The price revision it was made for.
+    data_revision: str
+    kind: OverrideKind
+    source: Source
+    #: Both days are included; a split or payout has one day.
+    start_date: date
+    end_date: date
+    amount: float | None
+    #: Why it was made. Blank only on some moved from the first version.
+    reason: str
+    enabled: bool
+    #: The last price check found that the stock's prices were replaced since.
+    outdated: bool
+
+    @property
+    def fix(self) -> PriceFix | None:
+        """The split or payout, or ``None`` for dates left out."""
+        if self.kind == "leave_out" or self.amount is None:
+            return None
+        return PriceFix(
+            security_id=self.security_id,
+            data_revision=self.data_revision,
+            ticker=self.ticker,
+            source=self.source,
+            day=self.start_date,
+            kind=self.kind,
+            amount=self.amount,
+        )
+
+
+class AuditEntry(BaseModel):
+    """One line of the permanent record of what was changed, and why."""
+
+    model_config = ConfigDict(frozen=True)
+
+    override_id: int | None
+    at: datetime
+    ticker: str
+    action: str
+    note: str
+    #: The override (or the finding, for "Fine") as it was after the change.
+    state: dict[str, Any]
+
+
 class PriceFinding(BaseModel):
     """One suspected fault in one stock's stored past prices."""
 
@@ -128,6 +211,7 @@ class ReviewedFinding(PriceFinding):
     """A finding with the user's decision on it, if any."""
 
     status: Status = "open"
+    override_id: int | None = None
     exclude_from: date | None = None
     exclude_to: date | None = None
     note: str = ""
@@ -184,6 +268,146 @@ def _insert(conn: sqlite3.Connection, findings: list[PriceFinding]) -> None:
     )
 
 
+def _given(reason: str) -> str:
+    """Return the reason, or raise ``ValueError`` when there is none."""
+    if not reason.strip():
+        raise ValueError("say why, so the history makes sense later")
+    return reason.strip()
+
+
+def _audit(
+    conn: sqlite3.Connection,
+    override_id: int | None,
+    ticker: str,
+    action: str,
+    note: str,
+    state: Mapping[str, object],
+    at: str | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO price_audit (override_id, at, ticker, action, note, state_json)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (override_id, at or _now(), ticker, action, note, json.dumps(state)),
+    )
+
+
+def _override(conn: sqlite3.Connection, override_id: int) -> PriceOverride | None:
+    names = tuple(PriceOverride.model_fields)
+    row = conn.execute(
+        f"SELECT {', '.join(names)} FROM price_overrides WHERE id = ?", (override_id,)
+    ).fetchone()
+    return None if row is None else PriceOverride.model_validate(dict(zip(names, row)))
+
+
+def _change(
+    conn: sqlite3.Connection, override_id: int, note: str, action: str, **values: object
+) -> None:
+    """Update one override and audit it; a change to nothing leaves no trace."""
+    before = _override(conn, override_id)
+    if before is None:
+        raise ValueError("that override does not exist")
+    conn.execute(
+        f"UPDATE price_overrides SET {', '.join(f'{name} = ?' for name in values)}"
+        " WHERE id = ?",
+        (*values.values(), override_id),
+    )
+    after = _override(conn, override_id)
+    assert after is not None
+    if after != before:
+        state = after.model_dump(mode="json")
+        _audit(conn, override_id, after.ticker, action, note, state)
+
+
+def _save(
+    conn: sqlite3.Connection,
+    values: dict[str, object],
+    reason: str,
+    action: str = "Added",
+    at: str | None = None,
+) -> int:
+    """Add an override, or turn on and update the one already there."""
+    values = values | {"reason": reason}
+    same = ["security_id", "kind", "source", "start_date"]
+    # Another range is another override; another amount changes the same one.
+    same += ["end_date"] if values["kind"] == "leave_out" else ["data_revision"]
+    found = conn.execute(
+        "SELECT id, enabled FROM price_overrides WHERE "
+        + " AND ".join(f"{name} = ?" for name in same),
+        [values[name] for name in same],
+    ).fetchone()
+    if found is not None:
+        change = "Changed" if found[1] else "Turned on"
+        _change(conn, found[0], reason, change, **values, enabled=1, outdated=0)
+        return found[0]
+    cursor = conn.execute(
+        f"INSERT INTO price_overrides ({', '.join(values)}, enabled)"
+        f" VALUES ({', '.join('?' * len(values))}, 1)",
+        tuple(values.values()),
+    )
+    assert cursor.lastrowid is not None
+    after = _override(conn, cursor.lastrowid)
+    assert after is not None
+    state = after.model_dump(mode="json")
+    _audit(conn, after.id, after.ticker, action, reason, state, at)
+    return after.id
+
+
+def _leave_out(finding: PriceFinding, start: str, end: str) -> dict[str, object]:
+    return {
+        "security_id": finding.security_id,
+        "ticker": finding.ticker,
+        "data_revision": finding.data_revision,
+        "kind": "leave_out",
+        "source": "App",
+        "start_date": start,
+        "end_date": end,
+        "amount": None,
+    }
+
+
+def _fix_values(fix: PriceFix) -> dict[str, object]:
+    values = fix.model_dump(mode="json")
+    day = values.pop("day")
+    return values | {"start_date": day, "end_date": day}
+
+
+def _move_old_choices(conn: sqlite3.Connection) -> None:
+    """Turn the left-out decisions and fixes of the first version into overrides."""
+    moved = "Moved from the first version"
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(price_decisions)")]
+    if "override_id" not in columns:
+        conn.execute("ALTER TABLE price_decisions ADD COLUMN override_id INTEGER")
+    tickers = dict(conn.execute("SELECT security_id, ticker FROM price_findings"))
+    rows = conn.execute(
+        "SELECT rowid, security_id, data_revision, start_date, end_date, note,"
+        " decided_at FROM price_decisions"
+        " WHERE verdict = 'exclude' AND override_id IS NULL ORDER BY decided_at"
+    ).fetchall()
+    for rowid, security_id, revision, start, end, note, at in rows:
+        values: dict[str, object] = {
+            "security_id": security_id,
+            "ticker": tickers.get(security_id, security_id),
+            "data_revision": revision,
+            "kind": "leave_out",
+            "source": "App",
+            "start_date": start,
+            "end_date": end,
+            "amount": None,
+        }
+        conn.execute(
+            "UPDATE price_decisions SET override_id = ? WHERE rowid = ?",
+            (_save(conn, values, note, moved, at), rowid),
+        )
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE name = 'price_fixes'"
+    ).fetchone():
+        names = tuple(PriceFix.model_fields)
+        for row in conn.execute(f"SELECT {', '.join(names)} FROM price_fixes"):
+            fix = PriceFix.model_validate(dict(zip(names, row)))
+            _save(conn, _fix_values(fix), "", moved)
+        conn.execute("DROP TABLE price_fixes")
+
+
 class PriceChecksRepository:
     """Typed access to the past-price findings and decisions."""
 
@@ -191,9 +415,16 @@ class PriceChecksRepository:
         self._connect = connect
 
     def ensure_schema(self) -> None:
-        """Create the tables if missing (idempotent)."""
+        """Create the tables, and move the first version's choices, once."""
         with session(self._connect) as conn:
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= _VERSION:
+                return
             conn.executescript(_SCHEMA)
+            conn.execute("BEGIN IMMEDIATE")
+            # Another process may have moved them while this one waited.
+            if conn.execute("PRAGMA user_version").fetchone()[0] < _VERSION:
+                _move_old_choices(conn)
+                conn.execute(f"PRAGMA user_version = {_VERSION}")
 
     def run(self) -> PriceCheckRun | None:
         """Return the latest run, if the checks ever ran."""
@@ -235,13 +466,26 @@ class PriceChecksRepository:
             )
 
     def finish_run(
-        self, findings: list[PriceFinding], checked: int, compared: int
+        self,
+        findings: list[PriceFinding],
+        checked: int,
+        compared: int,
+        revisions: Mapping[str, str] | None = None,
     ) -> None:
-        """Replace every finding and end the run, in one transaction."""
+        """Replace every finding and end the run, in one transaction.
+
+        ``revisions`` maps each checked stock to its current price revision, to
+        mark the overrides that were made for prices since replaced.
+        """
         now = _now()
         with session(self._connect) as conn:
             conn.execute("DELETE FROM price_findings")
             _insert(conn, findings)
+            conn.executemany(
+                "UPDATE price_overrides SET outdated = data_revision <> ?"
+                " WHERE security_id = ?",
+                [(revision, key) for key, revision in (revisions or {}).items()],
+            )
             conn.execute(
                 "UPDATE price_check_run SET finished_at = ?, updated_at = ?,"
                 " checked_at = ?, checked = ?, compared = ?, error = NULL",
@@ -256,37 +500,77 @@ class PriceChecksRepository:
             )
             _insert(conn, findings)
 
-    def fixes(self) -> list[PriceFix]:
-        """Return every split and payout the user entered."""
-        names = tuple(PriceFix.model_fields)
+    def overrides(self) -> list[PriceOverride]:
+        """Return every override, on or off."""
+        names = tuple(PriceOverride.model_fields)
         with session(self._connect) as conn:
             rows = conn.execute(
-                f"SELECT {', '.join(names)} FROM price_fixes ORDER BY ticker, day"
+                f"SELECT {', '.join(names)} FROM price_overrides"
+                " ORDER BY ticker, start_date, id"
             ).fetchall()
-        return [PriceFix.model_validate(dict(zip(names, row))) for row in rows]
+        return [PriceOverride.model_validate(dict(zip(names, row))) for row in rows]
 
-    def add_fix(self, fix: PriceFix) -> None:
-        """Save (or change) a split or payout."""
+    def audit(self) -> list[AuditEntry]:
+        """Return the whole audit, newest first."""
         with session(self._connect) as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO price_fixes VALUES (?, ?, ?, ?, ?, ?, ?)",
-                tuple(fix.model_dump(mode="json").values()),
-            )
+            rows = conn.execute(
+                "SELECT override_id, at, ticker, action, note, state_json"
+                " FROM price_audit ORDER BY id DESC"
+            ).fetchall()
+        names = tuple(AuditEntry.model_fields)
+        return [
+            AuditEntry.model_validate(dict(zip(names, (*row[:5], json.loads(row[5])))))
+            for row in rows
+        ]
 
-    def remove_fix(self, fix: PriceFix) -> None:
-        """Delete a split or payout the user entered."""
+    def fixes(self) -> list[PriceFix]:
+        """Return the splits and payouts that are turned on."""
+        return [o.fix for o in self.overrides() if o.enabled and o.fix is not None]
+
+    def add_fix(self, fix: PriceFix, reason: str) -> None:
+        """Save, change or turn back on a split or payout."""
         with session(self._connect) as conn:
-            conn.execute(
-                "DELETE FROM price_fixes WHERE security_id = ? AND data_revision = ?"
-                " AND source = ? AND day = ? AND kind = ?",
-                (
-                    fix.security_id,
-                    fix.data_revision,
-                    fix.source,
-                    fix.day.isoformat(),
-                    fix.kind,
-                ),
-            )
+            _save(conn, _fix_values(fix), _given(reason))
+
+    def switch(self, override_id: int, enabled: bool, note: str) -> None:
+        """Turn one override on or off, saying why; its own reason stays."""
+        action = "Turned on" if enabled else "Turned off"
+        with session(self._connect) as conn:
+            _change(conn, override_id, _given(note), action, enabled=int(enabled))
+
+    def edit(
+        self,
+        override_id: int,
+        reason: str,
+        dates: tuple[date, date] | None = None,
+        data_revision: str | None = None,
+    ) -> None:
+        """Change an override's reason and, for left-out dates, its range.
+
+        ``data_revision`` confirms it for the stock's current prices.
+        """
+        reason = _given(reason)
+        values: dict[str, object] = {"reason": reason}
+        if data_revision is not None:
+            values |= {"data_revision": data_revision, "outdated": 0}
+        with session(self._connect) as conn:
+            item = _override(conn, override_id)
+            if item is None:
+                raise ValueError("that override does not exist")
+            if dates is not None:
+                if item.kind != "leave_out":
+                    raise ValueError("a split or payout happens on one day")
+                if dates[0] > dates[1]:
+                    raise ValueError("the first day is after the last")
+                start, end = (day.isoformat() for day in dates)
+                if conn.execute(
+                    "SELECT 1 FROM price_overrides WHERE security_id = ? AND id <> ?"
+                    " AND kind = 'leave_out' AND start_date = ? AND end_date = ?",
+                    (item.security_id, override_id, start, end),
+                ).fetchone():
+                    raise ValueError("another override already has those dates")
+                values |= {"start_date": start, "end_date": end}
+            _change(conn, override_id, reason, "Changed", **values)
 
     def findings(self) -> list[ReviewedFinding]:
         """Return every finding with the decision on its price revision."""
@@ -295,10 +579,12 @@ class PriceChecksRepository:
                 "SELECT f.security_id, f.kind, f.ticker, f.data_revision,"
                 " f.start_date, f.end_date, f.summary, f.evidence_json,"
                 " f.comparisons_json,"
-                " COALESCE(d.verdict, 'open'), d.start_date, d.end_date,"
+                " CASE WHEN d.verdict = 'ok' THEN 'ok' WHEN o.enabled THEN 'exclude'"
+                " ELSE 'open' END, d.override_id, o.start_date, o.end_date,"
                 " COALESCE(d.note, '')"
                 " FROM price_findings AS f LEFT JOIN price_decisions AS d"
                 " USING (security_id, kind, data_revision)"
+                " LEFT JOIN price_overrides AS o ON o.id = d.override_id"
                 " ORDER BY f.ticker, f.kind"
             ).fetchall()
         names = tuple(ReviewedFinding.model_fields)
@@ -317,27 +603,45 @@ class PriceChecksRepository:
     def decide(
         self, finding: PriceFinding, verdict: Verdict, start: date, end: date, note: str
     ) -> None:
-        """Save (or change) the decision on one finding."""
+        """Mark one finding fine, or leave dates out with an override.
+
+        Leaving dates out needs a reason. Findings that need the same dates share
+        one override.
+        """
+        first, last = start.isoformat(), end.isoformat()
         with session(self._connect) as conn:
+            override_id = None
+            if verdict == "exclude":
+                values = _leave_out(finding, first, last)
+                override_id = _save(conn, values, _given(note))
+            else:
+                state = finding.model_dump(mode="json", exclude={"comparisons"})
+                _audit(conn, None, finding.ticker, "Marked fine", note, state)
             conn.execute(
-                "INSERT OR REPLACE INTO price_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO price_decisions (security_id, kind,"
+                " data_revision, verdict, start_date, end_date, note, decided_at,"
+                " override_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     finding.security_id,
                     finding.kind,
                     finding.data_revision,
                     verdict,
-                    start.isoformat(),
-                    end.isoformat(),
+                    first,
+                    last,
                     note,
                     _now(),
+                    override_id,
                 ),
             )
 
     def reopen(self, finding: PriceFinding) -> None:
-        """Remove the decision on one finding."""
+        """Undo "Fine" on one finding. Dates left out are turned off instead."""
         with session(self._connect) as conn:
-            conn.execute(
-                "DELETE FROM price_decisions"
-                " WHERE security_id = ? AND kind = ? AND data_revision = ?",
+            gone = conn.execute(
+                "DELETE FROM price_decisions WHERE security_id = ? AND kind = ?"
+                " AND data_revision = ? AND verdict = 'ok'",
                 (finding.security_id, finding.kind, finding.data_revision),
-            )
+            ).rowcount
+            if gone:
+                state = finding.model_dump(mode="json", exclude={"comparisons"})
+                _audit(conn, None, finding.ticker, "Reopened", "", state)

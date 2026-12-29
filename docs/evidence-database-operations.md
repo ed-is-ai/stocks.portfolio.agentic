@@ -43,10 +43,24 @@ as a substitute for the planned storage migration.
 Data Quality > Past prices (or `uv run python -m app.cli.check_prices`) reads
 the active snapshot's pinned prices and flags reused tickers, returns no second
 source shows, barely traded or stuck prices, missing days and duplicates. It
-opens the evidence databases read-only. Findings and decisions live in
-`data/price_checks.db`; a decision applies to one price revision, so new prices
-reopen it. The left-out dates download as JSON rows of security id, ticker,
-first day, first day usable again and reason. 
+opens the evidence databases read-only. Everything the user decides lives in
+`data/price_checks.db`:
+
+- `price_findings` holds the flags, replaced by every check. `price_decisions`
+  says which ones the user settled; new prices for a stock reopen its flags.
+- `price_overrides` holds what backtests change: dates to leave out, and splits
+  or payouts to add. Each has a reason and a start and end date (a split or
+  payout has one day), and is turned on or off, never deleted. It keeps
+  working when the flag it came from goes away. If a stock's prices are replaced,
+  the next check marks its overrides: left-out dates still apply, but added
+  splits and payouts do not, because the new prices may already include them.
+- `price_audit` records every change with its time, reason and the override as
+  it was afterwards. The database refuses to edit or delete these rows.
+
+The database is not in Git, so back the file up before bulk changes. The left-out
+dates that are on download as JSON rows of security id, ticker, first day, first
+day usable again and reason.
+
 A new app backtest reads the left-out dates once, when it is prepared, and
 keeps them in its run record: it buys nothing inside a range and sells a
 position held when one begins at the last close before it. Runs with different
@@ -56,8 +70,7 @@ averages worked out after it ends.
 Each flag shows the closes and returns of every source side by side. When one
 source misses a split or payout, or counts a split twice, enter it on the flag
 and name that source: the stock is checked again at once. These entries are
-kept in `price_fixes`, belong to one price revision like decisions do and change
-no stored price. A new app backtest uses the entries for the app's own prices:
+overrides too, but belong to one price revision, and change no stored price. A new app backtest uses the entries for the app's own prices:
 it pins them in its run record and corrects each price read, so holdings,
 dividends and averages all follow. Entries for EODHD or WIKI only correct the
 comparison. Runs with different entries are not comparable. The prepared monthly

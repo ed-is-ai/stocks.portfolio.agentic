@@ -1,5 +1,6 @@
 """Data Quality > Past prices: run the checks, review findings, export."""
 
+from collections.abc import Callable
 from datetime import date, timedelta
 from typing import Annotated, Literal, get_args
 
@@ -10,6 +11,7 @@ from app.api.routes.views import render_shell
 from app.api.templating import templates
 from app.core.security import require_local_or_token
 from app.repositories.price_checks_repo import (
+    AuditEntry,
     FixKind,
     Kind,
     PriceChecksRepository,
@@ -20,9 +22,10 @@ from app.repositories.price_checks_repo import (
 )
 from app.services.price_checks import (
     add_fix,
+    edit_override,
     open_repository,
-    remove_fix,
     start_checks,
+    switch_override,
 )
 
 router = APIRouter()
@@ -48,6 +51,15 @@ RepoDep = Annotated[PriceChecksRepository, Depends(open_repository)]
 KindFilter = Kind | Literal["all"]
 
 
+def _history(repo: PriceChecksRepository) -> dict[int, list[AuditEntry]]:
+    """Group the audit by override, newest first."""
+    found: dict[int, list[AuditEntry]] = {}
+    for entry in repo.audit():
+        if entry.override_id is not None:
+            found.setdefault(entry.override_id, []).append(entry)
+    return found
+
+
 def _render(
     request: Request,
     repo: PriceChecksRepository,
@@ -58,6 +70,7 @@ def _render(
 ) -> HTMLResponse:
     """Render one page of findings, or the progress of a run."""
     every = repo.findings()
+    overrides, history = repo.overrides(), _history(repo)
     in_status = [f for f in every if f.status == status]
     shown = [f for f in in_status if kind in ("all", f.kind)]
     pages = max(1, -(-len(shown) // PAGE_SIZE))
@@ -80,7 +93,8 @@ def _render(
             },
             "kind_labels": KIND_LABELS,
             "status_labels": STATUS_LABELS,
-            "fixes": repo.fixes(),
+            "overrides": overrides,
+            "history": history,
             "sources": get_args(Source),
             "error": error,
         },
@@ -135,17 +149,19 @@ def decide_price_finding(
     kind: KindFilter = "all",
     page: Annotated[int, Query(ge=1)] = 1,
 ) -> HTMLResponse:
-    """Save, change or undo (``open``) the decision on one finding."""
+    """Mark a finding fine, leave dates out, or undo "Fine" (``open``)."""
     finding = _find(repo, security_id, finding_kind, data_revision)
     error = None
     if verdict == "open":
         repo.reopen(finding)
     else:
         first, last = start or finding.start_date, end or finding.end_date
-        if first > last:
-            error = f"{finding.ticker} was not saved: the first day is after the last."
-        else:
+        try:
+            if first > last:
+                raise ValueError("the first day is after the last")
             repo.decide(finding, verdict, first, last, note.strip())
+        except ValueError as problem:
+            error = f"{finding.ticker} was not saved: {problem}."
     return _render(request, repo, status, kind, page, error)
 
 
@@ -164,12 +180,12 @@ def fix_price_source(
     day: Annotated[date, Form()],
     fix_kind: Annotated[FixKind, Form()],
     amount: Annotated[float, Form(gt=0, le=1000, allow_inf_nan=False)],
-    action: Annotated[Literal["add", "remove"], Form()] = "add",
+    note: Annotated[str, Form(max_length=500)] = "",
     status: Status = "open",
     kind: KindFilter = "all",
     page: Annotated[int, Query(ge=1)] = 1,
 ) -> HTMLResponse:
-    """Enter or remove a split or payout, then check that stock again."""
+    """Enter a split or payout, then check that stock again."""
     fix = PriceFix(
         security_id=security_id,
         data_revision=data_revision,
@@ -179,16 +195,70 @@ def fix_price_source(
         kind=fix_kind,
         amount=amount,
     )
-    run = repo.run()
-    error = None
-    if run and run.running:
-        error = "Wait for the check to finish, then try again."
-    else:
-        try:
-            (add_fix if action == "add" else remove_fix)(repo, fix)
-        except ValueError as problem:
-            error = f"{ticker} was not changed: {problem}."
+    error = _attempt(repo, ticker, lambda: add_fix(repo, fix, note))
     return _render(request, repo, status, kind, page, error)
+
+
+@router.post(
+    "/data-quality/prices/override",
+    response_class=HTMLResponse,
+    dependencies=[Depends(require_local_or_token)],
+)
+def switch_price_override(
+    request: Request,
+    repo: RepoDep,
+    override_id: Annotated[int, Form(ge=1)],
+    enabled: Annotated[bool, Form()],
+    note: Annotated[str, Form(max_length=500)] = "",
+    status: Status = "open",
+    kind: KindFilter = "all",
+    page: Annotated[int, Query(ge=1)] = 1,
+) -> HTMLResponse:
+    """Turn one override on or off."""
+    error = _attempt(
+        repo,
+        "The override",
+        lambda: switch_override(repo, override_id, enabled, note),
+    )
+    return _render(request, repo, status, kind, page, error)
+
+
+@router.post(
+    "/data-quality/prices/override/edit",
+    response_class=HTMLResponse,
+    dependencies=[Depends(require_local_or_token)],
+)
+def edit_price_override(
+    request: Request,
+    repo: RepoDep,
+    override_id: Annotated[int, Form(ge=1)],
+    start: Annotated[date | None, Form()] = None,
+    end: Annotated[date | None, Form()] = None,
+    note: Annotated[str, Form(max_length=500)] = "",
+    status: Status = "open",
+    kind: KindFilter = "all",
+    page: Annotated[int, Query(ge=1)] = 1,
+) -> HTMLResponse:
+    """Change one override's reason and, for left-out dates, its start and end."""
+    dates = None if start is None or end is None else (start, end)
+    error = _attempt(
+        repo, "The override", lambda: edit_override(repo, override_id, note, dates)
+    )
+    return _render(request, repo, status, kind, page, error)
+
+
+def _attempt(
+    repo: PriceChecksRepository, subject: str, change: Callable[[], None]
+) -> str | None:
+    """Make a change unless a check is running; return what went wrong."""
+    run = repo.run()
+    if run and run.running:
+        return "Wait for the check to finish, then try again."
+    try:
+        change()
+    except ValueError as problem:
+        return f"{subject} was not changed: {problem}."
+    return None
 
 
 def _find(
@@ -210,14 +280,14 @@ def left_out_prices(repo: RepoDep) -> JSONResponse:
     """
     rows = [
         [
-            f.security_id,
-            f.ticker,
-            f.exclude_from.isoformat(),
-            (f.exclude_to + timedelta(days=1)).isoformat(),
-            f.note or KIND_LABELS[f.kind],
+            o.security_id,
+            o.ticker,
+            o.start_date.isoformat(),
+            (o.end_date + timedelta(days=1)).isoformat(),
+            o.reason or "Left out",
         ]
-        for f in repo.findings()
-        if f.status == "exclude" and f.exclude_from and f.exclude_to
+        for o in repo.overrides()
+        if o.enabled and o.kind == "leave_out"
     ]
     return JSONResponse(
         rows, headers={"Content-Disposition": 'attachment; filename="left-out.json"'}
