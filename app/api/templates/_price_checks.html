@@ -1,5 +1,5 @@
 {# Data Quality > Past prices. Findings are suspicions; the user decides, and
-   the stored prices are never changed. #}
+   the stored prices are never changed. Overrides sit on top of them. #}
 {% set url = "/partials/data-quality/prices" %}
 {% set here = "status=" ~ status ~ "&kind=" ~ kind ~ "&page=" ~ page %}
 {% set running = run and run.running %}
@@ -10,6 +10,8 @@
   <h2>Past prices</h2>
   <p class="dq-lead">Checks the prices your strategy backtests use for signs of
     wrong data. A flag is a reason to look, not proof.</p>
+  {% if overrides %}{% set on = overrides|selectattr("enabled")|list|length %}
+  <p class="dq-lead"><a href="#price-overrides">Overrides: {{ on }} on, {{ overrides|length - on }} off</a></p>{% endif %}
 </div>
 
 <div class="dq-controls">
@@ -94,10 +96,11 @@
             <button type="submit" name="verdict" value="exclude" class="sm-btn sm-btn-primary">Leave these dates out</button>
           </details>
           {% else %}
-          {% if f.status == "exclude" %}<div>{{ f.exclude_from }} to {{ f.exclude_to }}</div>{% endif %}
+          {% if f.status == "exclude" %}<div>Left out {{ f.exclude_from }} to {{ f.exclude_to }}.
+            <a href="#override-{{ f.override_id }}">Turn off or see history</a></div>{% endif %}
           {% if f.note %}<div class="dq-sec-disp">{{ f.note }}</div>{% endif %}
-          <button type="submit" name="verdict" value="open" class="sm-btn sm-btn-secondary"
-                  aria-label="Undo the decision on {{ f.ticker }}">Undo</button>
+          {% if f.status == "ok" %}<button type="submit" name="verdict" value="open" class="sm-btn sm-btn-secondary"
+                  aria-label="Undo the decision on {{ f.ticker }}">Undo</button>{% endif %}
           {% endif %}
         </form>
   {% if f.status == "open" and f.kind in ("disagree", "jump") and f.comparisons %}
@@ -123,6 +126,7 @@
         </select></label>
       <label>New shares per old share, or $ per share
         <input type="number" name="amount" min="0.0001" max="1000" step="any" required class="form-control form-control-sm" placeholder="2 for a 2-for-1 split"></label>
+      <label>Why <input type="text" name="note" maxlength="500" class="form-control form-control-sm"></label>
       <button type="submit" class="sm-btn sm-btn-primary">Save and check again</button>
     </form>
   </details>
@@ -146,31 +150,39 @@
 <p class="dq-note">Nothing here.</p>
 {% endif %}
 
-{% if fixes %}
-<h3>Splits and payouts you added</h3>
+{% endif %}
+
+{% if overrides %}
+<h3 id="price-overrides">Overrides</h3>
+<p class="dq-note">New backtests use the ones that are on. The stored prices and saved results never change.
+  Changes to EODHD or WIKI only correct the comparison above, because backtests do not use those prices.</p>
 <div class="table-responsive">
 <table class="dq-table">
-  <thead><tr><th>Stock</th><th>Source</th><th>Date</th><th>Change</th><th></th></tr></thead>
+  <thead><tr><th>Stock</th><th>Change</th><th>Why</th><th>State</th><th>History</th></tr></thead>
   <tbody>
-  {% for x in fixes %}
-    <tr><td class="dq-sec-id">{{ x.ticker }}</td><td>{{ x.source }}</td><td>{{ x.day }}</td>
-      <td>{% if x.kind == "split" %}{{ "%g"|format(x.amount) }}-for-1 split{% else %}${{ "%g"|format(x.amount) }} payout{% endif %}</td>
-      <td><form hx-post="/data-quality/prices/fix?{{ here }}" hx-target="#price-checks" hx-swap="outerHTML" hx-disabled-elt="find button">
-        {% for name in ("security_id", "data_revision", "ticker", "source", "day", "amount") %}
-        <input type="hidden" name="{{ name }}" value="{{ x[name] }}">{% endfor %}
-        <input type="hidden" name="fix_kind" value="{{ x.kind }}">
-        <button type="submit" name="action" value="remove" class="sm-btn sm-btn-secondary"
-                aria-label="Remove the {{ x.ticker }} {{ x.kind }} on {{ x.day }}">Remove</button></form></td></tr>
+  {% for o in overrides %}
+    <tr id="override-{{ o.id }}"><td class="dq-sec-id">{{ o.ticker }}</td>
+      <td>{% if o.kind == "leave_out" %}Leave out {{ o.start_date }}{% if o.end_date != o.start_date %} to {{ o.end_date }}{% endif %}
+        {% else %}{{ o.source }}: {% if o.kind == "split" %}{{ "%g"|format(o.amount) }}-for-1 split{% else %}${{ "%g"|format(o.amount) }} payout{% endif %} on {{ o.start_date }}{% endif %}
+        {% if o.outdated %}<div class="dq-sec-disp">This stock's prices were replaced since.
+          {% if o.kind == "leave_out" %}The dates are still left out: check they still need to be.{% else %}Not used: add it again if it is still needed.{% endif %}</div>{% endif %}</td>
+      <td>{{ why.get(o.id, "") }}</td>
+      <td><form class="dq-decide" hx-post="/data-quality/prices/override?{{ here }}" hx-target="#price-checks" hx-swap="outerHTML" hx-disabled-elt="find button">
+        <input type="hidden" name="override_id" value="{{ o.id }}">
+        <input type="hidden" name="enabled" value="{{ 'false' if o.enabled else 'true' }}">
+        <b>{{ "On" if o.enabled else "Off" }}</b>
+        <details><summary class="sm-btn sm-btn-secondary text-nowrap" aria-label="Turn {{ 'off' if o.enabled else 'on' }} the {{ o.ticker }} override from {{ o.start_date }}">Turn {{ "off" if o.enabled else "on" }}…</summary>
+          <label>Why <input type="text" name="note" maxlength="500" class="form-control form-control-sm"></label>
+          <button type="submit" class="sm-btn sm-btn-primary">Turn {{ "off" if o.enabled else "on" }}</button>
+        </details></form></td>
+      <td><details><summary>{{ history[o.id]|length }} change{{ "" if history[o.id]|length == 1 else "s" }}</summary>
+        <ul>{% for e in history[o.id] %}<li>{{ e.at.strftime("%Y-%m-%d %H:%M") }} UTC: {{ e.action }}
+          {%- if e.state.amount %} ({{ "%g"|format(e.state.amount) }}){% endif %}{% if e.note %}. {{ e.note }}{% endif %}</li>{% endfor %}</ul>
+        </details></td></tr>
   {% endfor %}
   </tbody>
 </table>
 </div>
-<p class="dq-note">The stored prices are unchanged. New backtests use the ones added to App; those added to EODHD or WIKI only correct the comparison, because backtests never use those prices. Saved results do not change.</p>
-{% endif %}
-
-{% if status_counts["exclude"] %}
-<p class="dq-note"><a href="/data-quality/prices/left-out.json" download>Download the left-out dates</a>
-  for the research replays. New backtests skip these dates; saved results do not change.</p>
-{% endif %}
+<p class="dq-note"><a href="/data-quality/prices/left-out.json" download>Download the left-out dates</a> that are on, for the research replays.</p>
 {% endif %}
 </div>

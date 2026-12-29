@@ -269,13 +269,27 @@ def test_leave_out_then_download_then_undo(
         "note": "ticker reused",
     }
     body = client.post("/data-quality/prices/decide", data=form).text
-    assert "BBB" in body and "AAA" not in body and "Left out 1" in body
+    assert 'aria-label="BBB:' in body and 'aria-label="AAA:' not in body
+    assert "Left out 1" in body and "Leave out 2010-01-04 to 2011-06-30" in body
     rows = client.get("/data-quality/prices/left-out.json").json()
     # The end is exclusive in the file, inclusive on screen.
     assert rows == [["id-AAA", "AAA", "2010-01-04", "2011-07-01", "ticker reused"]]
 
-    undone = client.post("/data-quality/prices/decide", data=form | {"verdict": "open"})
-    assert "To review 2" in undone.text
+    (item,) = repo.overrides()
+    switch = {
+        "override_id": str(item.id),
+        "enabled": "false",
+        "note": "right after all",
+    }
+    undone = client.post("/data-quality/prices/override", data=switch).text
+    assert "To review 2" in undone and "right after all" in undone
+    assert client.get("/data-quality/prices/left-out.json").json() == []
+    again = client.post("/data-quality/prices/override", data=switch | {"enabled": "1"})
+    assert "Left out 1" in again.text and "3 changes" in again.text
+    missing = client.post(
+        "/data-quality/prices/override", data=switch | {"override_id": "9"}
+    )
+    assert "does not exist" in missing.text
 
 
 def test_decisions_reject_bad_dates_and_outdated_findings(
@@ -299,7 +313,7 @@ def test_decisions_reject_bad_dates_and_outdated_findings(
     assert outdated.status_code == 404
 
 
-def test_adding_and_removing_a_fix_checks_the_stock_again(
+def test_switching_a_fix_checks_the_stock_again(
     client: TestClient, repo: PriceChecksRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ours = _stock()
@@ -338,14 +352,133 @@ def test_adding_and_removing_a_fix_checks_the_stock_again(
     assert "2-for-1 split" in client.post(url, data=form).text
     assert [f.kind for f in repo.findings()] == ["identity"]
 
-    client.post(url, data=form | {"action": "remove"})
-    assert {f.kind for f in repo.findings()} == {"identity", "disagree"}
+    (item,) = repo.overrides()
+    for enabled, kinds in (
+        ("false", {"identity", "disagree"}),
+        ("true", {"identity"}),
+        ("false", {"identity", "disagree"}),
+    ):
+        data = {"override_id": str(item.id), "enabled": enabled}
+        client.post("/data-quality/prices/override", data=data)
+        assert {f.kind for f in repo.findings()} == kinds
     assert repo.fixes() == []
 
     for bad in ({"source": "WIKI"}, {"day": "2010-01-02"}):
         assert "was not changed" in client.post(url, data=form | bad).text
     assert client.post(url, data=form | {"amount": "0"}).status_code == 422
     assert repo.fixes() == []
+
+
+def test_an_override_outlives_its_finding_and_its_prices(
+    client: TestClient, repo: PriceChecksRepository
+) -> None:
+    repo.claim_run()
+    repo.finish_run([_finding()], 1, 1)
+    repo.decide(_finding(), "exclude", date(2010, 1, 4), date(2011, 1, 4), "reused")
+    repo.finish_run([], 1, 1, {"id-AAA": "r2"})
+    (item,) = repo.overrides()
+    assert (item.enabled, item.outdated) == (True, True)
+    assert "prices were replaced" in client.get("/partials/data-quality/prices").text
+    # Deciding again on the new prices confirms it, and adds no second one.
+    renewed = _finding(revision="r2")
+    repo.finish_run([renewed], 1, 1, {"id-AAA": "r2"})
+    repo.decide(renewed, "exclude", date(2010, 1, 4), date(2011, 1, 4), "still")
+    (item,) = repo.overrides()
+    assert not item.outdated
+    assert [e.action for e in repo.audit()] == ["Changed", "Added"]
+
+
+def test_two_findings_with_the_same_dates_share_one_override(
+    repo: PriceChecksRepository,
+) -> None:
+    pair = [_finding(), _finding().model_copy(update={"kind": "volume"})]
+    repo.claim_run()
+    repo.finish_run(pair, 1, 1)
+    for finding in pair:
+        repo.decide(finding, "exclude", date(2010, 1, 4), date(2011, 1, 4), "x")
+    (item,) = repo.overrides()
+    repo.switch(item.id, False)
+    assert {f.status for f in repo.findings()} == {"open"}
+
+
+def test_the_audit_records_real_changes_and_cannot_be_edited(
+    repo: PriceChecksRepository, tmp_path: Path
+) -> None:
+    fix = PriceFix(
+        security_id="id-AAA",
+        data_revision="r1",
+        ticker="AAA",
+        source="App",
+        day=date(2010, 1, 4),
+        kind="payout",
+        amount=10,
+    )
+    repo.add_fix(fix, "special dividend")
+    repo.add_fix(fix, "saved twice")
+    repo.add_fix(fix.model_copy(update={"amount": 12}), "typo")
+    (item,) = repo.overrides()
+    repo.switch(item.id, False, "not sure")
+    repo.switch(item.id, False)
+    repo.decide(_finding(), "ok", date(2010, 1, 4), date(2012, 1, 4), "real move")
+    repo.reopen(_finding())
+    repo.reopen(_finding())
+    seen = [(e.action, e.note, e.state.get("amount")) for e in reversed(repo.audit())]
+    assert seen == [
+        ("Added", "special dividend", 10),
+        ("Changed", "typo", 12),
+        ("Turned off", "not sure", 12),
+        ("Marked fine", "real move", None),
+        ("Reopened", "", None),
+    ]
+    with sqlite3.connect(tmp_path / "checks.db") as conn:
+        for statement in (
+            "DELETE FROM price_audit",
+            "UPDATE price_audit SET note = ''",
+            "DELETE FROM price_overrides",
+        ):
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(statement)
+
+
+def test_the_first_versions_choices_become_overrides_once(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE price_findings (security_id, kind, ticker, data_revision,
+                start_date, end_date, summary, evidence_json, comparisons_json);
+            CREATE TABLE price_decisions (security_id TEXT, kind TEXT,
+                data_revision TEXT, verdict TEXT, start_date TEXT, end_date TEXT,
+                note TEXT, decided_at TEXT,
+                PRIMARY KEY (security_id, kind, data_revision));
+            CREATE TABLE price_fixes (security_id, data_revision, ticker, source,
+                day, kind, amount);
+            INSERT INTO price_findings VALUES
+                ('a', 'identity', 'AAA', 'r', '2010-01-04', '2012-01-04', 's', '[]',
+                 '[]');
+            INSERT INTO price_decisions VALUES
+                ('a', 'identity', 'r', 'exclude', '2010-01-04', '2011-01-04', 'why',
+                 '2026-12-28T22:00:00+00:00'),
+                ('a', 'volume', 'r', 'exclude', '2010-01-04', '2011-01-04', 'why',
+                 '2026-12-28T22:00:01+00:00'),
+                ('b', 'jump', 'r', 'ok', '2010-01-04', '2011-01-04', '',
+                 '2026-12-28T22:00:02+00:00');
+            INSERT INTO price_fixes VALUES
+                ('b', 'r', 'BBB', 'App', '2010-10-04', 'payout', 10.0);
+            """
+        )
+    repo = PriceChecksRepository(lambda: sqlite3.connect(path))
+    repo.ensure_schema()
+    repo.ensure_schema()
+    assert [(o.ticker, o.kind, o.enabled) for o in repo.overrides()] == [
+        ("AAA", "leave_out", True),
+        ("BBB", "payout", True),
+    ]
+    assert [f.status for f in repo.findings()] == ["exclude"]
+    assert [f.amount for f in repo.fixes()] == [10.0]
+    first = repo.audit()[-1]
+    assert (first.note, first.at.isoformat()) == ("why", "2026-12-28T22:00:00+00:00")
+    assert len(repo.audit()) == 2
 
 
 def test_run_starts_once_and_shows_progress(

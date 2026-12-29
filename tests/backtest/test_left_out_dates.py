@@ -186,6 +186,11 @@ def test_launch_pins_the_users_choices_cut_to_the_run(
             security_id="sec-aapl", start=date(2026, 2, 1), end=date(2026, 2, 20)
         ),
     )
+    repo.finish_run([], 1, 1)  # A later check no longer finds anything.
+    assert _launched(PointInTimeRepo()).left_out_dates != ()
+    for item in repo.overrides():
+        repo.switch(item.id, False)
+    assert _launched(PointInTimeRepo()).left_out_dates == ()
 
 
 def test_runs_with_different_left_out_dates_are_not_comparable(tmp_path: Path) -> None:

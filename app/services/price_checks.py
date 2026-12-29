@@ -15,7 +15,7 @@ import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Iterable
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -617,7 +617,7 @@ def _read(member: Member, fixes: Fixes) -> tuple[Stock, Others]:
         return stock, _second_sources(wiki, stock, fixes)
 
 
-def add_fix(repo: PriceChecksRepository, fix: PriceFix) -> None:
+def add_fix(repo: PriceChecksRepository, fix: PriceFix, note: str = "") -> None:
     """Save a split or payout and check the stock again.
 
     Raises ``ValueError`` when it cannot apply to that source and day.
@@ -636,15 +636,31 @@ def add_fix(repo: PriceChecksRepository, fix: PriceFix) -> None:
             resolve_correction(access, fix)  # Backtests must be able to use it.
         finally:
             access.close()
-    repo.add_fix(fix)
+    repo.add_fix(fix, note)
     _recheck(repo, member)
 
 
-def remove_fix(repo: PriceChecksRepository, fix: PriceFix) -> None:
-    """Delete a split or payout and check the stock again."""
-    member = _member(fix.security_id)
-    repo.remove_fix(fix)
-    _recheck(repo, member)
+def switch_override(
+    repo: PriceChecksRepository, override_id: int, enabled: bool, note: str = ""
+) -> None:
+    """Turn an override on or off, and check the stock again if it needs it.
+
+    Raises ``ValueError`` when it does not exist or can no longer apply.
+    """
+    item = next((o for o in repo.overrides() if o.id == override_id), None)
+    if item is None:
+        raise ValueError("that override does not exist")
+    if item.fix is None:
+        repo.switch(override_id, enabled, note)
+    elif enabled:
+        add_fix(repo, item.fix, note)
+    else:
+        repo.switch(override_id, False, note)
+        # One made for replaced prices changes nothing that needs checking.
+        with suppress(ValueError):
+            member = _member(item.security_id)
+            if member.data_revision == item.data_revision:
+                _recheck(repo, member)
 
 
 def _recheck(repo: PriceChecksRepository, member: Member) -> None:
@@ -679,7 +695,8 @@ def run_checks(repo: PriceChecksRepository) -> None:
             findings, compared = check_all(
                 stocks, exits, lambda stock: _second_sources(wiki, stock, fixes)
             )
-        repo.finish_run(findings, len(stocks), compared)
+        revisions = {m.security_id: m.data_revision for m in members}
+        repo.finish_run(findings, len(stocks), compared, revisions)
     except Exception as error:
         repo.fail_run(str(error) or type(error).__name__)
         raise
