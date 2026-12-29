@@ -453,3 +453,29 @@
 @media (max-width: 40rem) {
   .dq-imp { grid-template-columns: 1fr; }
 }
+
+/* ── Past prices ───────────────────────────────────── */
+.dq-sub, .dq-back { font-size: var(--fs-xs); color: var(--muted); }
+#price-checks .dq-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin-bottom: 1rem; }
+#price-checks .dq-filters { margin-bottom: 0.6rem; }
+#price-checks .dq-filter:disabled { opacity: 0.5; }
+.dq-finding { padding: 1rem 0; border-top: 1px solid var(--border); }
+#price-checks h3 { font-size: 1.05rem; margin: 0 0 0.35rem; }
+.dq-finding p { margin: 0 0 0.4rem; }
+.dq-finding ul { font-size: var(--fs-xs); color: var(--muted); margin: 0 0 0.5rem; padding-left: 1rem; }
+.dq-compare { max-width: 44rem; font-variant-numeric: tabular-nums; }
+.dq-compare thead th { cursor: default; }
+.dq-compare td, .dq-compare thead th:not(:first-child) { text-align: right; }
+.dq-compare tbody th { font-weight: 400; white-space: nowrap; }
+.dq-compare .dq-change { border-bottom: 2px solid var(--border); }
+.dq-off { background: var(--amber-bg); font-weight: 600; }
+.dq-actions { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0.4rem; margin-top: 0.6rem; }
+.dq-fix summary { list-style: none; }
+.dq-fix summary::-webkit-details-marker { display: none; }
+.dq-fix label { display: block; font-size: var(--fs-2xs); color: var(--muted); margin: 0.4rem 0; }
+.dq-decide { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0.4rem; }
+.dq-decide summary { list-style: none; }
+.dq-decide summary::-webkit-details-marker { display: none; }
+.dq-decide details[open] { flex-basis: 100%; }
+.dq-decide label { display: block; font-size: var(--fs-2xs); color: var(--muted); margin: 0.4rem 0; }
+.dq-pages { margin-top: 0.6rem; }
