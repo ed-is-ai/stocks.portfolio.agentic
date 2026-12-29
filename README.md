@@ -212,7 +212,7 @@ Runtime dependencies are declared in `pyproject.toml`.
 | `fastapi`, `uvicorn` | Provide and serve the web application and API. |
 | `jinja2`, `python-multipart` | Render the dashboard and process HTML form submissions. |
 | `requests` | Calls HTTP-based market and news sources. |
-| `tradingview-screener` | Queries TradingView's scanner for US and UK candidates. |
+| `tradingview-screener` | Queries TradingView's scanner for US and UK candidates. No longer on PyPI, so the original file is kept in `vendor/`. |
 | `tenacity` | Adds bounded retries and backoff around fragile external sources. |
 | `apscheduler` | Schedules pipeline runs around US market hours. |
 | `openpyxl` | Produces formatted Excel analysis reports. |
