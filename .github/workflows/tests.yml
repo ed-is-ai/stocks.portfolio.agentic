@@ -5,7 +5,8 @@ on:
   pull_request:
 jobs:
   pytest:
-    runs-on: ubuntu-latest
+    # Playwright does not support ubuntu 26.04 yet, which ubuntu-latest now uses.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
