@@ -104,7 +104,7 @@ PROTOCOL_SCHEMA_VERSION = "strategy_protocol.v6"
 #: exactly) instead of returning this placeholder's digest. The version
 #: string itself is kept only as the ``defaults`` identity fed into that
 #: digest -- bump it whenever fill/ledger/action semantics change.
-LEDGER_ACTION_METRICS_POLICY_VERSION = "ledger_action_metrics.v3"
+LEDGER_ACTION_METRICS_POLICY_VERSION = "ledger_action_metrics.v4"
 
 #: The concrete file behind the real fill/ledger/action/skip-reason
 #: semantics ``_ledger_action_metrics_digest`` now hashes -- mirrors

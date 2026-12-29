@@ -405,18 +405,15 @@ def _prices(evidence: StoredHistoricalEvidence) -> pd.DataFrame:
     if frame.adj_close.notna().all():
         index = frame.adj_close
     else:
-        # Closes are already split-adjusted here; dividends are as paid.
+        # Closes and dividends are both already divided by later splits here.
         dividend = pd.Series(0.0, frame.index)
-        later_splits = pd.Series(1.0, frame.index)
         for action in evidence.actions:
             day = pd.Timestamp(str(action["session"]))
             value = float.fromhex(str(action["value"]))
-            if action["action_type"] == "split":
-                later_splits[frame.index < day] *= value
-            else:
+            if action["action_type"] == "dividend":
                 dividend[frame.index == day] = value
         one = pd.Series(1.0, frame.index)
-        index = total_return(frame.close, dividend / later_splits, one)
+        index = total_return(frame.close, dividend, one)
     traded = frame.close.copy()
     for action in evidence.actions:
         if action["action_type"] == "split":

@@ -7,6 +7,7 @@ import pytest
 
 from app.services.backtest.corporate_actions import (
     DIVIDEND_CASH_POLICY_VERSION,
+    actions_as_paid,
     SPLIT_ACCOUNTING_POLICY_VERSION,
     PositionState,
     apply_dividend_cash,
@@ -138,3 +139,21 @@ def test_corporate_action_arithmetic_ignores_ambient_rounding_and_traps() -> Non
         Decimal("9"), Decimal("0.33333333333333333333333333333333333333333333333333")
     )
     assert result.value_before == result.value_after == Decimal("3.00000000")
+
+
+def test_a_dividend_before_a_split_is_paid_on_the_shares_of_the_day() -> None:
+    """Stored 0.16 with a later 2-for-1 split was 0.32 a share (P&G, 2000)."""
+    paid, split, last = date(2000, 1, 19), date(2004, 6, 21), date(2005, 1, 3)
+    actions = tuple(
+        CorporateAction(day, kind, Decimal(value), "r")
+        for day, kind, value in (
+            (paid, "dividend", "0.16"),
+            (split, "split", "2"),
+            (split, "dividend", "0.25"),
+            (last, "dividend", "0.28"),
+        )
+    )
+    assert [a.value for a in actions_as_paid(actions, paid)] == [Decimal("0.32")]
+    assert actions_as_paid(actions, split) == actions[1:3]
+    assert actions_as_paid(actions, last) == actions[3:]
+    assert actions_as_paid(actions, date(2001, 1, 2)) == ()

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal, DecimalException
+from typing import Iterable
 
 from app.services.backtest.market_planes import (
     CorporateAction,
@@ -15,7 +17,7 @@ from app.services.backtest.market_planes import (
 )
 
 SPLIT_ACCOUNTING_POLICY_VERSION = "SplitAccountingPolicyV2"
-DIVIDEND_CASH_POLICY_VERSION = "DividendCashPolicyV2"
+DIVIDEND_CASH_POLICY_VERSION = "DividendCashPolicyV3"
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,31 @@ class SplitApplication:
 class DividendCashApplication:
     cash_credit: Decimal
     event: CorporateActionEvent
+
+
+def actions_as_paid(
+    actions: Iterable[CorporateAction], session: date
+) -> tuple[CorporateAction, ...]:
+    """Return one session's actions, with its dividend as paid that day.
+
+    Stored dividends are divided by every later split, but positions hold the
+    shares of the day. ``actions`` must run to the end of the evidence.
+    """
+    known = tuple(actions)
+    later = tuple(
+        a.value for a in known if a.action_type == "split" and a.session > session
+    )
+    today = tuple(a for a in known if a.session == session)
+    if not later:
+        return today
+    with deterministic_decimal_context():
+        factor = math.prod(later, start=Decimal(1))
+        return tuple(
+            replace(a, value=quantize_eight(a.value * factor))
+            if a.action_type == "dividend"
+            else a
+            for a in today
+        )
 
 
 def _validate_position(position: PositionState) -> None:
@@ -123,7 +150,7 @@ def apply_dividend_cash(
     quote_currency: str,
     quote_unit: str,
 ) -> DividendCashApplication:
-    """Credit only shares explicitly carried into D under DividendCashPolicyV2."""
+    """Credit only shares explicitly carried into D under DividendCashPolicyV3."""
     if action.action_type != "dividend":
         raise MarketDataPolicyError(
             "unsupported_corporate_action",
