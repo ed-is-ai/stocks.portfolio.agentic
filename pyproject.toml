@@ -35,3 +35,8 @@ dev = [
     "pytest-json-report>=1.5.0",
     "ruff>=0.15.18",
 ]
+
+# Its PyPI project and GitHub repository were deleted in 2026. This is the
+# original published wheel (MIT licence inside).
+[tool.uv.sources]
+tradingview-screener = { path = "vendor/tradingview_screener-3.2.1-py3-none-any.whl" }
