@@ -7,14 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from app.repositories import db
-from app.repositories.wiki_price_repo import WikiPriceRepository
 from app.services.backtest.point_in_time_roster import point_in_time_rows
 from app.services.index_membership.ticker_companies import (
     COMPANIES_PATH,
     TickerCompany,
-    copy_histories,
+    _split_ratios,
+    eodhd_rows,
     load_companies,
+    load_renames,
     split_interval,
 )
 from tests.backtest.point_in_time_sources import event, interval
@@ -65,6 +65,24 @@ def test_listed_company_gets_its_own_row_and_its_own_exit() -> None:
         point_in_time_rows(spells, exits, {}, [], companies=[OLD_DELL])
 
 
+def test_company_that_trades_on_is_held_until_its_own_prices_stop() -> None:
+    spells = [interval("DELL", "1996-09-06", "2010-01-04")]
+    spans = {"DELL@20131028": ("1988-06-22", "2013-10-28")}
+
+    def exit_for(events: dict) -> dict:
+        rows, _ = point_in_time_rows(spells, events, spans, [], companies=[OLD_DELL])
+        return rows[0]["terminal_exit"]
+
+    left = exit_for({})
+    assert (left["exit_date"], left["event_type"]) == ("2013-10-29", "delisting")
+    key = "DELL@1996-09-06"
+    failed = event("DELL", "1996-09-06", "2010-01-04", "bankruptcy", None)
+    assert exit_for({key: failed})["exit_date"] == "2013-10-29"
+    assert exit_for({key: failed})["event_type"] == "bankruptcy"
+    bought = event("DELL", "1996-09-06", "2010-01-04", "acquisition", 13.65)
+    assert exit_for({key: bought})["exit_date"] == "2010-01-04"
+
+
 def test_copied_history_is_as_traded_and_stops_with_the_company(tmp_path: Path) -> None:
     def save(kind: str, rows: list[dict[str, object]]) -> None:
         body = gzip.compress(json.dumps(rows).encode())
@@ -81,21 +99,62 @@ def test_copied_history_is_as_traded_and_stops_with_the_company(tmp_path: Path) 
     save("eod", [price | {"date": day} for day in days])
     save("splits", [{"date": "2013-10-25", "split": "2.000000/1.000000"}])
     save("div", [{"date": "2013-10-28", "unadjustedValue": 0.5}])
-    archive = tmp_path / "wiki.db"
-    connect = db.make_connect(lambda: archive)
-    WikiPriceRepository(connect).ensure_schema()
-
-    for _ in range(2):  # a second copy replaces the first
-        assert copy_histories(archive, [OLD_DELL], [tmp_path]) == {"DELL@20131028": 3}
-    with db.session(connect) as conn:
-        rows = conn.execute(
-            "SELECT date, close, volume, ex_dividend, split_ratio FROM wiki_prices"
-        ).fetchall()
-    assert [tuple(r) for r in rows] == [
+    rows = eodhd_rows(OLD_DELL, [tmp_path])
+    assert {row[0] for row in rows} == {"DELL@20131028"}
+    assert [(r[1], *r[5:]) for r in rows] == [
         ("2013-10-24", 11.0, 100.0, 0.0, 1.0),
         ("2013-10-25", 11.0, 200.0, 0.0, 2.0),
         ("2013-10-28", 11.0, 200.0, 0.5, 1.0),
     ]
+
+
+def test_renamed_company_is_one_stock_with_all_its_index_dates() -> None:
+    spells = [
+        interval("FB", "2013-12-23", "2022-06-09"),
+        interval("META", "2022-06-09", None),
+        interval("IAC", "2006-12-01", "2008-08-21"),
+        interval("MTCH", "2021-09-20", None),
+        interval("CPRI", "2016-01-04", "2020-05-12"),
+        interval("KORS", "2013-11-13", "2018-09-19"),
+    ]
+    exits = {
+        "FB@2013-12-23": event("FB", "2013-12-23", "2022-06-09", "acquisition", 1.0)
+    }
+
+    rows, _ = point_in_time_rows(
+        spells, exits, {}, [], renames={"FB": "META", "IAC": "MTCH", "KORS": "CPRI"}
+    )
+
+    assert [(r["symbol"], r["membership_intervals"]) for r in rows] == [
+        ("CPRI", [["2013-11-13", "2020-05-12"]]),
+        ("META", [["2013-12-23", None]]),
+        ("MTCH", [["2006-12-01", "2008-08-21"], ["2021-09-20", None]]),
+    ]
+    assert all(r["terminal_exit"] is None for r in rows)
+
+
+def test_split_already_in_the_prices_is_not_applied_again() -> None:
+    def day(when: str, close: float, adjusted: float) -> dict[str, object]:
+        return {"date": when, "close": close, "adjusted_close": adjusted}
+
+    real = [day("2001-05-10", 40.0, 20.0), day("2001-05-14", 20.0, 20.0)]
+    already = [day("2001-05-10", 20.0, 20.0), day("2001-05-14", 20.2, 20.2)]
+    split = [{"date": "2001-05-14", "split": "2.000000/1.000000"}]
+    assert _split_ratios("ANY", real, split) == {"2001-05-14": 2.0}
+    assert _split_ratios("ANY", already, split) == {}
+
+    # The split day itself has no price, so the next day carries it.
+    weekend = [{"date": "2001-05-12", "split": "2.000000/1.000000"}]
+    assert _split_ratios("ANY", real, weekend) == {"2001-05-14": 2.0}
+    assert _split_ratios("RTN", already, split) == {"2001-05-14": 1.0}
+
+
+def test_rename_list_loads_and_refuses_a_chain(tmp_path: Path) -> None:
+    assert load_renames()["FB"] == "META"
+    chain = tmp_path / "renames.csv"
+    chain.write_text("old_ticker,new_ticker\nHCP,PEAK\nPEAK,DOC\n")
+    with pytest.raises(ValueError, match="more than once"):
+        load_renames(chain)
 
 
 def test_company_list_loads_and_refuses_overlaps(tmp_path: Path) -> None:

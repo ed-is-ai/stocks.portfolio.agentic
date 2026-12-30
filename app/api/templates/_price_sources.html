@@ -1,0 +1,42 @@
+{# Where one stock's prices came from: joined companies, then backtests now. #}
+{% if not listed and not used %}
+<p class="dq-note">No stock called {{ ticker }} is in the company list or the prepared strategy history.</p>
+{% endif %}
+{% for item in listed %}
+<h4>{{ item.company.company }} <span class="dq-sec-disp">{{ item.company.ticker }}, joined history</span></h4>
+{% if day %}
+{% set found = item.stretches|selectattr("start_date", "le", day)|selectattr("end_date", "ge", day)|first if item.priced else none %}
+<p>{% if found %}<b>{{ day }}</b>: price from {{ found.price }}; volume
+  {% if found.volume == "estimated" %}estimated{% elif found.volume %}from {{ found.volume }}{% else %}not known{% endif %};
+  dividends from {{ found.dividends }}.{% else %}No price is held for {{ day }}.{% endif %}</p>
+{% endif %}
+<div class="table-responsive">
+<table class="dq-table">
+  <caption class="dq-sec-disp">Every day, by source</caption>
+  <thead><tr><th>First day</th><th>Last day</th><th>Days</th><th>Price</th><th>High, low and volume</th><th>Dividends</th></tr></thead>
+  <tbody>{% for s in item.stretches %}
+    <tr><td class="text-nowrap">{{ s.start_date }}</td><td class="text-nowrap">{{ s.end_date }}</td><td>{{ "{:,}".format(s.days) }}</td>
+      <td>{{ s.price }}</td><td>{% if s.volume == "estimated" %}Usual volume, estimated{% else %}{{ s.volume or "None" }}{% endif %}</td><td>{{ s.dividends }}</td></tr>
+  {% endfor %}</tbody>
+</table>
+<table class="dq-table">
+  <caption class="dq-sec-disp">Other histories compared with these prices</caption>
+  <thead><tr><th>History</th><th>Days compared</th><th>Days that disagree</th><th>Result</th></tr></thead>
+  <tbody>{% for m in item.matches %}
+    {% set name = source_labels[m.source] ~ " " ~ m.code %}
+    <tr><td>{{ name }}</td><td>{{ "{:,}".format(m.days) }}</td>
+      <td>{% if m.differ is none %}&ndash;{% else %}{{ "{:.1%}".format(m.differ) }}{% endif %}</td>
+      <td>{{ {"same": "Same shares", "unsure": "Unsure", "different": "Another company, or bad data", "too short": "Too few days to tell"}[m.verdict] }}
+        {%- if m.verdict == "different" and item.stretches|selectattr("volume", "equalto", name)|list %}. Its volume is used only where both prices move together for 60 days or more{% endif %}</td></tr>
+  {% else %}<tr><td colspan="4">None found.</td></tr>{% endfor %}</tbody>
+</table>
+</div>
+{% endfor %}
+{% if used %}
+<h4>{{ ticker }} in backtests now</h4>
+<ul>{% for u in used %}
+  <li>{{ u.first }} to {{ u.last }}: every day from {{ "Yahoo" if u.provider == "yfinance" else "the local price archive" }}
+    {%- for o in u.choices %}, except {{ o.start_date }} to {{ o.end_date }} from {{ source_labels[o.source] }} ({{ o.reason }}){% endfor %}.</li>
+{% endfor %}</ul>
+{% if listed %}<p class="dq-note">The joined history is used once the strategy history is next prepared.</p>{% endif %}
+{% endif %}
