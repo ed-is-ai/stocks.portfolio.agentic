@@ -89,6 +89,26 @@ comparable, and the prepared monthly scans do not change.
 The checks compare tickers, not company names, so a wrong company whose prices
 start in time, trade normally and match the second source is not flagged.
 
+## Companies that shared a ticker
+
+A ticker can pass from one company to another, and Yahoo keeps only the company
+that uses it now. `config/ticker_companies.csv` lists each earlier company, the
+dates its shares used the ticker and where its own prices are. The stock list
+then holds it as a separate stock, named `TICKER@` plus its last day
+(`DELL@20131029`), so its prices never mix with the later company's.
+
+Copy the histories into the local price archive first, and again after any new
+WIKI import, giving the folders of downloaded EODHD files (the last one wins):
+
+```bash
+uv run python -m app.services.index_membership.ticker_companies <folder> ...
+```
+
+Without them the stock list is refused. These stocks are stored under the `wiki`
+provider, whichever source `price_source` names. Most of the EODHD files for
+companies that no longer trade list no dividends, so their returns are slightly
+understated.
+
 ## Consistent offline backup
 
 Never copy just the live `.db` file: committed pages may still reside in WAL.

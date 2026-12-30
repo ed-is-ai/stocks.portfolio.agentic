@@ -227,3 +227,31 @@ def test_bulk_cache_write_is_atomic_and_bulk_read_returns_only_hits(tmp_path) ->
             )
         )
     assert repo.detector_fragment(_key(third)) is None
+
+
+def test_cache_lookup_does_not_read_the_whole_cache(tmp_path) -> None:
+    """The join must start from the wanted keys, not scan every cached row."""
+    path = tmp_path / "backtest.db"
+    _repo(path)
+    statements: list[str] = []
+    connect = db.make_connect(lambda: path)
+
+    def traced() -> sqlite3.Connection:
+        conn = connect()
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    fragment = _fragment()
+    repo = BacktestRepository(traced)
+    repo.compare_and_insert_detector_fragment(
+        _key(fragment), fragment.canonical_json_bytes()
+    )
+    assert repo.detector_fragment(_key(fragment)) == fragment
+
+    joins = [s for s in statements if "JOIN" in s and "detector_cache_keys" in s]
+    assert len(joins) == 2
+    with db.session(connect) as conn:
+        BacktestRepository._populate_detector_cache_keys(conn, (_key(fragment),))
+        for sql in joins:
+            plan = [r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
+            assert any(step.startswith("SEARCH c ") for step in plan), plan

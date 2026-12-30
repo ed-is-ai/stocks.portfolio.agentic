@@ -28,6 +28,11 @@ from app.services.backtest.reconstruction_roster import (
 )
 from app.services.index_membership.coverage import price_spans, read_only
 from app.services.index_membership.sp500_import import INDEX_ID
+from app.services.index_membership.ticker_companies import (
+    TickerCompany,
+    load_companies,
+    split_interval,
+)
 from app.services.index_membership.wiki_link import (
     Override,
     load_overrides,
@@ -55,8 +60,12 @@ def point_in_time_rows(
     wiki_spans: Spans,
     overrides: Sequence[Override],
     yf_spans: Spans | None = None,
+    companies: Sequence[TickerCompany] = (),
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
     """Return one roster row per ticker and the exits kept for continuity.
+
+    A listed company that shared its ticker with another gets a row of its own
+    (gh-151); only the rest of the ticker's intervals follow the rules below.
 
     ``events`` is keyed by ``security_key``. Every interval up to the last one
     ended by an exit that a later same-ticker interval follows is dropped (the
@@ -68,6 +77,19 @@ def point_in_time_rows(
     yf = yf_spans or {}
     trades_after = spans_trade_after((wiki_spans, yf))
     rows, continuity = [], []
+    for company in companies:
+        owned: list[MembershipInterval] = []
+        rest: list[MembershipInterval] = []
+        for interval in intervals:
+            if interval.ticker != company.ticker:
+                rest.append(interval)
+                continue
+            own, others = split_interval(interval, company)
+            owned += [] if own is None else [own]
+            rest += others
+        if owned:
+            intervals = rest
+            rows.append(_company_row(company, owned, events, wiki_spans))
     ordered = sorted(intervals, key=lambda i: (i.ticker, i.start_date))
     for ticker, group in groupby(ordered, key=lambda i: i.ticker):
         kept, carried = _after_last_exit(list(group), events, trades_after)
@@ -121,6 +143,28 @@ def _ends_near(span: tuple[str, str] | None, end: date, *, late_ok: bool) -> boo
     )
 
 
+def _company_row(
+    company: TickerCompany,
+    spells: list[MembershipInterval],
+    events: Mapping[str, TerminalEvent],
+    wiki_spans: Spans,
+) -> dict[str, Any]:
+    """Return a listed company's row, priced from its own archived history."""
+    name = company.archive_ticker
+    if name not in wiki_spans:
+        raise ValueError(
+            f"no archived prices for {company.company} ({name}); "
+            "copy them with app.services.index_membership.ticker_companies"
+        )
+    spells = sorted(spells, key=lambda s: s.start_date)
+    last = spells[-1]
+    event = events.get(last.security_key)
+    if event is not None and event.exit_date != last.end_date:
+        events = {}  # it ended another company's use of the ticker
+    row = _row(name, spells, events, wiki_spans, (), {}, archived=True)
+    return row | {"symbol": company.ticker, "company": company.company}
+
+
 def _row(
     ticker: str,
     spells: list[MembershipInterval],
@@ -128,6 +172,8 @@ def _row(
     wiki_spans: Spans,
     overrides: Sequence[Override],
     yf_spans: Spans,
+    *,
+    archived: bool = False,
 ) -> dict[str, Any]:
     """Build one row. The provider is ``wiki`` when the last interval ended
     with a WIKI-fallback event and the WIKI series reaches that end; when no
@@ -138,7 +184,9 @@ def _row(
     event = events.get(last.security_key) if last.end_date is not None else None
     provider, symbol = "yfinance", ticker.replace(".", "-")
     end = None if last.end_date is None else date.fromisoformat(last.end_date)
-    if end is not None and event is not None:
+    if archived:
+        provider, symbol = "wiki", ticker
+    elif end is not None and event is not None:
         if event.event_type in WIKI_FALLBACK_EVENTS:
             # Overrides are dated; look the WIKI ticker up on the last member day.
             last_day = (end - timedelta(days=1)).isoformat()
@@ -188,6 +236,7 @@ class PointInTimeRosterSourceAdapter:
         overrides_path: Path,
         *,
         price_db: Path | None = None,
+        companies_path: Path | None = None,
         since: date = DEFAULT_SINCE,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -195,6 +244,7 @@ class PointInTimeRosterSourceAdapter:
         self._wiki_db = wiki_db
         self._overrides_path = overrides_path
         self._price_db = price_db
+        self._companies_path = companies_path
         self._since = since
         self._clock = clock
 
@@ -232,6 +282,9 @@ class PointInTimeRosterSourceAdapter:
             wiki_spans,
             load_overrides(self._overrides_path),
             yf_spans,
+            ()
+            if self._companies_path is None
+            else load_companies(self._companies_path),
         )
         return RosterSourcePayloadV1.build(
             source=RosterSource.SP500_POINT_IN_TIME,

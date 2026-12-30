@@ -61,6 +61,7 @@ from app.services.backtest.source_manifest import (
     yfinance_ingestion_source_manifest,
 )
 from app.services.backtest.trading_calendar import TradingCalendar
+from app.services.index_membership.ticker_companies import COMPANIES_PATH
 
 if TYPE_CHECKING:
     from app.repositories.backtest_repo import BacktestRepository
@@ -381,6 +382,7 @@ class StrategyProviderBundleV1:
                     config.WIKI_PRICES_DB,
                     config.ROOT_DIR / "config" / "wiki_ticker_overrides.csv",
                     price_db=config.HISTORICAL_PRICE_CACHE,
+                    companies_path=COMPANIES_PATH,
                 ),
             ),
             TradingViewBatchMarketIdentityResolver(
