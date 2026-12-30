@@ -56,6 +56,7 @@ from app.services.backtest.price_corrections import scale_dividends, use_source
 from app.services.backtest.run_input_manifest import SourcePricesV1, SourceRowV1
 from app.services.index_membership import unify_prices
 from app.services.index_membership.coverage import read_only
+from app.services.index_membership.ticker_companies import load_companies
 
 #: Prices before this are not used by any backtest.
 CHECK_FROM = pd.Timestamp("2000-01-01")
@@ -626,6 +627,19 @@ def _wiki_rows(ticker: str) -> list[tuple]:
         ).fetchall()
 
 
+def _origin(evidence: StoredHistoricalEvidence) -> str:
+    """Return the source the app's prices came from.
+
+    Joined prices are all kept in the WIKI archive, wherever they came from.
+    """
+    name = evidence.requested_symbol
+    if "@" in name:
+        for company in load_companies():
+            if company.archive_ticker == name:
+                return company.price_source.lower()
+    return evidence.provider
+
+
 def source_prices(
     evidence: StoredHistoricalEvidence,
     choice: PriceOverride,
@@ -641,7 +655,7 @@ def source_prices(
     if choice.source in ("App", "SP500_DATA"):
         raise ValueError("choose EODHD or WIKI")
     end = min(choice.end_date, through)
-    if choice.source.lower() == evidence.provider:
+    if choice.source.lower() == _origin(evidence):
         raise ValueError(
             f"the app's {choice.ticker} prices are already {choice.source}"
         )
@@ -824,18 +838,20 @@ def _load(
         security_id=member.security_id,
         ticker=member.ticker,
         data_revision=member.data_revision,
-        provider=evidence.provider,
+        provider=_origin(evidence),
         spans=member.spans,
         prices=frame,
     )
 
 
 def _second_sources(wiki: sqlite3.Connection, stock: Stock, fixes: Fixes) -> Others:
-    """Read the other sources' prices, with the user's fixes to them."""
-    archive = None if stock.provider == "wiki" else wiki_prices(wiki, stock.ticker)
+    """Read the other sources' prices, with the user's fixes to them.
+
+    The source the app's own prices came from would only confirm itself.
+    """
     found: dict[Source, pd.DataFrame | None] = {
         "EODHD": eodhd_prices(stock.ticker),
-        "WIKI": archive,
+        "WIKI": wiki_prices(wiki, stock.ticker),
     }
     key = (stock.security_id, stock.data_revision)
     return {
@@ -843,7 +859,7 @@ def _second_sources(wiki: sqlite3.Connection, stock: Stock, fixes: Fixes) -> Oth
             paid=pd.Series(_paid(name, stock.ticker), dtype=float)
         )
         for name, prices in found.items()
-        if prices is not None
+        if prices is not None and name.lower() != stock.provider
     }
 
 

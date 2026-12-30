@@ -148,8 +148,9 @@ To answer a flag, mark it fine or choose a source for some dates. Both need a re
 Only a source that matches and has a price on every chosen day can be chosen. It is
 put at the scale of the prices next to the dates. If it does not line up on both
 sides it would add a move that never happened, so it is not used: the choice is kept
-and flagged until its dates change. Where it has only closes, the volume
-there was is kept. A choice that stops fitting after a new download is not used, and
+and flagged until its dates change. Splits the two sources list on different days
+count too. Where it has only closes, those days get one price for the open, high, low
+and close, and keep the volume there was. A choice that stops fitting after a new download is not used, and
 is flagged.
 A choice is an ordinary override: it joins that company's prices again at once, can be
 turned off, and stays in the history and in the export. If the joined prices change

@@ -28,6 +28,7 @@ from contextlib import closing
 from datetime import date
 from functools import lru_cache
 from itertools import groupby
+from math import log, prod
 from pathlib import Path
 from statistics import median
 from typing import Literal, NamedTuple
@@ -311,6 +312,18 @@ def _add_dividends(
             rows[index] = row._replace(dividend=found.dividend * scale)
 
 
+def _scale_change(ours: History, theirs: History) -> float:
+    """Return how far two histories' scales move apart over the same days.
+
+    One may list as a payout what the other lists as a split, so the smaller
+    change with or without payouts counts.
+    """
+    split = prod(r.split for r in ours) / prod(r.split for r in theirs)
+    paid = prod(1 + r.dividend / r.close for r in ours)
+    paid /= prod(1 + r.dividend / r.close for r in theirs)
+    return min(split, split * paid, key=lambda change: abs(log(change)))
+
+
 def _use_choice(
     rows: list[Day],
     origins: list[Origin],
@@ -327,9 +340,10 @@ def _use_choice(
     theirs = {r.day: r for r in other}
     first, last = str(choice.start_date), str(choice.end_date)
     picked = [i for i, r in enumerate(rows) if first <= r.day <= last]
-    if not picked:
-        return []
     name = label(*code)
+    if not picked:
+        text = f"{name} is not used: no prices are held for {first} to {last}."
+        return [Doubt(text)]
     for i in picked:
         if rows[i].day not in theirs:
             raise ValueError(f"{name} has no price on {rows[i].day}")
@@ -339,11 +353,21 @@ def _use_choice(
     for side, edge in zip(sides, (picked[0], picked[-1] + 1)):
         near = next((i for i in side if rows[i].day in theirs), None)
         if near is not None:
-            scales.append(rows[near].close / theirs[rows[near].day].close)
+            scale = rows[near].close / theirs[rows[near].day].close
+            # Splits between that day and the chosen ones change the scale. The
+            # chosen days bring their own; the day after them keeps ours.
+            if near < picked[0]:
+                start, end = rows[near].day, rows[picked[0] - 1].day
+            else:
+                start, end = rows[picked[-1]].day, rows[near].day
+            change = _scale_change(
+                [r for r in rows if start < r.day <= end],
+                [r for r in other if start < r.day <= end],
+            )
+            scales.append(scale / change if near < picked[0] else scale * change)
         elif side:
-            day = rows[edge].day
             text = f"{name} has no days on one side of your dates to line up with"
-            doubts.append(Doubt(f"{text}, so check the move on {day}.", code, day))
+            doubts.append(Doubt(f"{text}, so check the move on {rows[edge].day}."))
     step = scales[-1] / scales[0] - 1 if scales else 0.0
     if abs(step) > MOVE_GAP:
         day = rows[picked[-1] + 1].day
@@ -360,8 +384,8 @@ def _use_choice(
         if found.volume > 0:
             shape = (found.open * scale, found.high * scale, found.low * scale)
             volume, origin = found.volume / scale, name
-        else:  # Bare closes: keep the volume there was.
-            shape = (row.open, max(row.high, close), min(row.low, close))
+        else:  # Bare closes: keep the volume there was, not the rejected prices.
+            shape = (close, close, close)
             volume, origin = row.volume, origins[i].volume
         rows[i] = Day(
             row.day, *shape, close, volume, found.dividend * scale, found.split
@@ -391,13 +415,13 @@ def unify(
     histories: Mapping[Code, History],
     choices: Iterable[PriceOverride] = (),
     *,
-    strict: bool = False,
+    strict: PriceOverride | None = None,
 ) -> Unified:
     """Match and join one company's histories.
 
     A choice that does not fit is left out and returned as a doubt. Raises
-    ``ValueError`` when the listed source has no prices and, if ``strict``, when a
-    chosen one is not the same shares or has no price on a date it was chosen for.
+    ``ValueError`` when the listed source has no prices and when the ``strict``
+    choice is not the same shares or has no price on a date it was chosen for.
     """
     until = company.end_date.isoformat()
     listed: Code = (company.price_source, company.price_ticker)
@@ -431,7 +455,7 @@ def unify(
             code = _matching(company, choice, matches)
             doubts += _use_choice(rows, origins, choice, code, others[code])
         except ValueError as problem:
-            if strict:
+            if choice is strict:
                 raise
             doubts.append(Doubt(f"Your chosen source is not used: {problem}."))
     if company.price_source == "SP500_DATA":
@@ -464,9 +488,10 @@ def stretches(found: Unified) -> list[Stretch]:
 
 
 def revision(found: Unified) -> str:
-    """A digest of the joined prices and matches: a decision is about these."""
+    """A digest of the joined prices and what is in doubt: a decision is on these."""
     matches = [(m.source, m.code, m.verdict, m.jumps) for m in found.matches]
-    return hashlib.sha256(json.dumps([found.rows, matches]).encode()).hexdigest()
+    about = [found.rows, matches, *(doubt.text for doubt in found.doubts)]
+    return hashlib.sha256(json.dumps(about).encode()).hexdigest()
 
 
 def _comparison(
@@ -508,11 +533,16 @@ def _comparison(
 
 
 def _unexplained(
-    same: Sequence[Match], histories: Mapping[Code, History]
+    rows: History, same: Sequence[Match], histories: Mapping[Code, History]
 ) -> list[tuple[Match, list[str]]]:
     """Return the far-apart days on which no other matched source agrees with us."""
+    ours = {r.day for r in rows}
+    # A source shows no move on the first day it shares with us.
     held = {
-        (m.source, m.code): {r.day for r in histories[m.source, m.code]} for m in same
+        (m.source, m.code): set(
+            sorted(ours & {r.day for r in histories[m.source, m.code]})[1:]
+        )
+        for m in same
     }
     result = []
     for m in same:
@@ -542,7 +572,7 @@ def check_match(
     unsure = [m for m in found.matches if m.verdict == "unsure"]
     reasons: list[str] = []
     reasons.extend(doubt.text for doubt in found.doubts)
-    apart = _unexplained(same, histories)
+    apart = _unexplained(found.rows, same, histories)
     for m, days in apart:
         reasons.append(
             f"{label(m.source, m.code)} moves very differently on"
@@ -887,7 +917,7 @@ def check_choice(repo: PriceChecksRepository, choice: PriceOverride) -> None:
     ):
         raise ValueError(f"{company.ticker} has no prices on those dates")
     kept = [c for c in _choices(repo)[choice.security_id] if c.id != choice.id]
-    unify(company, PriceSources().histories(company), [*kept, choice], strict=True)
+    unify(company, PriceSources().histories(company), [*kept, choice], strict=choice)
 
 
 class NotJoinedError(RuntimeError):
@@ -898,18 +928,19 @@ def unify_again(repo: PriceChecksRepository, security_id: str) -> None:
     """Join one company's prices again after a choice about them changed.
 
     A company no longer listed has none to join. Raises ``NotJoinedError`` when the
-    archive cannot be written.
+    prices cannot be read or the archive cannot be written.
     """
-    listed = [c for c in load_companies() if company_key(c) == security_id]
-    if not listed:
-        repo.replace_matching([], security_id)
-        return
-    found, flag = _unify_listed(listed[0], PriceSources(), _choices(repo)[security_id])
     try:
+        listed = [c for c in load_companies() if company_key(c) == security_id]
+        if not listed:
+            repo.replace_matching([], security_id)
+            return
+        choices = _choices(repo)[security_id]
+        found, flag = _unify_listed(listed[0], PriceSources(), choices)
         save(WIKI_PRICES_DB, [found])
-    except sqlite3.Error as error:
+        repo.replace_matching([] if flag is None else [flag], security_id)
+    except (OSError, sqlite3.Error, ValueError) as error:
         raise NotJoinedError(str(error)) from error
-    repo.replace_matching([] if flag is None else [flag], security_id)
 
 
 def choose(

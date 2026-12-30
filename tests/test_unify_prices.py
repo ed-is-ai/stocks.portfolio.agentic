@@ -156,10 +156,15 @@ def test_a_chosen_source_that_does_not_fit_is_refused() -> None:
         ("WIKI", 10, 20, "WIKI has no history that matches"),  # Another company.
         ("SP500_DATA", 10, 20, "already the source"),
     ):
+        choice = _choice(source, first, last)
         with pytest.raises(ValueError, match=why):
-            unifier.unify(
-                COMPANY, histories, [_choice(source, first, last)], strict=True
-            )
+            unifier.unify(COMPANY, histories, [choice], strict=choice)
+    # An older choice that stopped fitting does not stop a new one.
+    good = _choice("EODHD", 10, 20)
+    old = _choice("EODHD", 190, 210, id=2)
+    found = unifier.unify(COMPANY, histories, [old, good], strict=good)
+    assert found.origins[15].price == "EODHD OLD"
+    assert "not used" in found.doubts[0].text
 
 
 def test_a_chosen_source_that_does_not_line_up_is_flagged_and_not_used() -> None:
@@ -178,6 +183,61 @@ def test_a_chosen_source_that_does_not_line_up_is_flagged_and_not_used() -> None
     assert f"not used for {_day(10)} to {_day(20)}" in flag.summary
     assert "+200%" in flag.summary
     assert [str(c.end) for c in flag.comparisons] == [_day(21)]
+
+
+def test_the_same_split_on_different_days_does_not_line_up() -> None:
+    def history(day: int, volume: float) -> list[Day]:
+        rows = _rows(range(300), volume)
+        rows[day:] = [r._replace(close=r.close / 2) for r in rows[day:]]
+        rows[day] = rows[day]._replace(split=2.0)
+        return rows
+
+    # Outside those days both sources have the same prices.
+    early: dict[Code, History] = {LISTED: history(121, 0), OTHER: history(100, 9)}
+    late: dict[Code, History] = {LISTED: history(100, 0), OTHER: history(121, 9)}
+    late_gap = {**late, OTHER: [r for r in late[OTHER] if r.day != _day(99)]}
+    for histories, first, last, step in (
+        (early, 100, 120, "+100%"),
+        (late, 101, 121, "+100%"),
+        (late_gap, 101, 121, "+100%"),
+    ):
+        found = unifier.unify(COMPANY, histories, [_choice("EODHD", first, last)])
+        assert found.rows[110].close == histories[LISTED][110].close
+        assert step in found.doubts[0].text
+    # Dates that take in both days are fine.
+    found = unifier.unify(COMPANY, early, [_choice("EODHD", 95, 130)])
+    assert found.doubts == () and found.origins[110].price == "EODHD OLD"
+
+
+def test_a_spin_off_listed_as_a_split_or_a_payout_lines_up() -> None:
+    ours, other = _rows(range(300)), _rows(range(300), 9.0)
+    for rows in (ours, other):
+        rows[121:] = [r._replace(close=r.close / 2) for r in rows[121:]]
+    ours[121] = ours[121]._replace(split=2.0)
+    other[121] = other[121]._replace(dividend=other[121].close)
+    histories: dict[Code, History] = {LISTED: ours, OTHER: other}
+    assert not unifier.unify(COMPANY, histories, [_choice("EODHD", 100, 120)]).doubts
+
+
+def test_bare_closes_replace_the_whole_day_and_keep_the_volume() -> None:
+    listed = COMPANY.model_copy(update={"price_source": "EODHD", "price_ticker": "OLD"})
+    wrong = _rows(range(200), 9.0)
+    bad = wrong[90].close * 3
+    wrong[90] = Day(wrong[90].day, bad, bad, bad, bad, 9.0)
+    histories: dict[Code, History] = {OTHER: wrong, LISTED: _rows(range(200))}
+    choice = _choice("SP500_DATA", 85, 95)
+    row = unifier.unify(listed, histories, [choice]).rows[90]
+    close = _rows(range(200))[90].close
+    assert row[1:6] == (close, close, close, close, 9.0)
+
+
+def test_a_choice_for_dates_without_prices_is_flagged() -> None:
+    histories: dict[Code, History] = {
+        LISTED: _rows(range(300)),
+        OTHER: _rows(range(300), 9.0),
+    }
+    found = unifier.unify(COMPANY, histories, [_choice("EODHD", 400, 410)])
+    assert "no prices are held" in found.doubts[0].text
 
 
 def test_a_chosen_source_with_nothing_on_one_side_is_used_and_flagged() -> None:
@@ -244,6 +304,11 @@ def test_one_missed_split_is_flagged_unless_another_source_agrees_with_us() -> N
     agreeing: dict[Code, History] = {**histories, ("WIKI", "OLD"): missed}
     found = unifier.unify(COMPANY, agreeing)
     assert unifier.check_match(found, agreeing, days) is None
+
+    # A source that starts on that day saw no move, so it confirms nothing.
+    starting: dict[Code, History] = {**histories, ("WIKI", "OLD"): missed[150:]}
+    found = unifier.unify(COMPANY, starting)
+    assert unifier.check_match(found, starting, days) is not None
 
 
 def test_a_new_doubt_reopens_a_decision_even_if_prices_are_unchanged() -> None:
@@ -402,6 +467,47 @@ def test_a_match_marked_fine_needs_a_reason_and_reopens_when_prices_change(
         "x",
     )
     assert repo.findings()[0].status == "open"
+
+
+def test_a_choice_that_is_not_used_reopens_a_match_marked_fine(
+    place: tuple[TestClient, PriceChecksRepository, Path],
+) -> None:
+    _, repo, _ = place
+    dates = date.fromisoformat(_day(5)), date.fromisoformat(_day(9))
+    # Day 10 is wrong in the file, so the source is matched but does not line up.
+    unifier.choose(repo, repo.findings()[0], "WIKI", dates, "x")
+    [saved] = repo.overrides()
+    repo.switch(saved.id, False, "off")
+    unifier.unify_again(repo, saved.security_id)
+    repo.decide(repo.findings()[0], "ok", *dates, "checked")
+    assert repo.findings()[0].status == "ok"
+    repo.switch(saved.id, True, "on")
+    unifier.unify_again(repo, saved.security_id)
+    [flag] = repo.findings()
+    assert flag.status == "open" and "is not used" in flag.summary
+
+
+@pytest.mark.parametrize("fault", [ValueError("no prices"), OSError("gone")])
+def test_a_saved_change_whose_prices_cannot_be_joined_says_it_was_saved(
+    place: tuple[TestClient, PriceChecksRepository, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    fault: Exception,
+) -> None:
+    client, repo, _ = place
+    dates = date.fromisoformat(_day(5)), date.fromisoformat(_day(15))
+    unifier.choose(repo, repo.findings()[0], "WIKI", dates, "the file is wrong")
+
+    def fail(*_: object) -> None:
+        raise fault
+
+    monkeypatch.setattr(unifier, "_unify_listed", fail)
+    [saved] = repo.overrides()
+    page = client.post(
+        "/data-quality/prices/override",
+        data={"override_id": str(saved.id), "enabled": "false", "note": "off"},
+    )
+    assert "was saved, but its prices were not joined again" in page.text
+    assert not repo.overrides()[0].enabled
 
 
 def test_a_choice_that_stops_fitting_is_flagged_and_can_still_be_turned_off(
