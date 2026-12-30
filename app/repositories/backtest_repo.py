@@ -9793,7 +9793,11 @@ class BacktestRepository:
     def detector_fragments(
         self, keys: Iterable[DetectorCacheKey]
     ) -> dict[DetectorCacheKey, DetectorFragmentEnvelopeV1]:
-        """Return all validated immutable cache hits in one set-based query."""
+        """Return all validated immutable cache hits in one set-based query.
+
+        ``CROSS JOIN`` makes SQLite start from the few wanted keys; left to
+        choose, it reads the whole cache for every call.
+        """
         unique = tuple(dict.fromkeys(keys))
         if not unique:
             return {}
@@ -9802,8 +9806,8 @@ class BacktestRepository:
             rows = conn.execute(
                 """SELECT c.security_id, c.date, c.detector, c.detector_version,
                           c.input_revision, c.scan_result_json, c.scan_result_digest
-                   FROM scan_reconstruction_cache AS c
-                   JOIN temp.detector_cache_keys AS k
+                   FROM temp.detector_cache_keys AS k
+                   CROSS JOIN scan_reconstruction_cache AS c
                      ON (k.security_id, k.date, k.detector, k.detector_version,
                          k.input_revision) = (c.security_id, c.date, c.detector,
                          c.detector_version, c.input_revision)"""
@@ -9861,8 +9865,8 @@ class BacktestRepository:
             rows = conn.execute(
                 """SELECT c.security_id, c.date, c.detector, c.detector_version,
                           c.input_revision, c.scan_result_json, c.scan_result_digest
-                   FROM scan_reconstruction_cache AS c
-                   JOIN temp.detector_cache_keys AS k
+                   FROM temp.detector_cache_keys AS k
+                   CROSS JOIN scan_reconstruction_cache AS c
                      ON (k.security_id, k.date, k.detector, k.detector_version,
                          k.input_revision) = (c.security_id, c.date, c.detector,
                          c.detector_version, c.input_revision)"""
