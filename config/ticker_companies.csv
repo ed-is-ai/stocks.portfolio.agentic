@@ -1,0 +1,22 @@
+ticker,company,start_date,end_date,price_source,price_ticker
+BBT,BB&T,1996-01-01,2019-12-08,EODHD,BBT_old
+BR,Burlington Resources,1996-01-01,2006-04-02,EODHD,BR_old
+CB,Chubb Corporation (before ACE),1996-01-01,2016-01-14,WIKI,CB
+CCU,Clear Channel Communications,1996-01-01,2008-07-30,EODHD,CCU_old
+CE,Concord EFS,1996-01-01,2004-02-26,EODHD,CE1
+CF,Charter One Financial,1996-01-01,2004-08-31,EODHD,CF1
+CPWR,Compuware,1996-01-01,2012-01-02,WIKI,CPWR
+CSR,Central and South West,1996-01-01,2000-06-15,EODHD,CSR1
+DD,DuPont (before DowDuPont),1996-01-01,2017-08-31,WIKI,DD
+DELL,Dell Inc. (before the 2013 buyout),1996-01-01,2013-10-29,WIKI,DELL
+DG,Dollar General (before the 2007 buyout),1996-01-01,2007-07-08,EODHD,DG1
+DOW,Dow Chemical,1996-01-01,2017-08-31,WIKI,DOW
+EP,El Paso,1996-01-01,2012-05-24,EODHD,EP_old
+GENZ,Genzyme,1996-01-01,2011-04-03,EODHD,GENZ_old
+HCA,HCA (before the 2006 buyout),1996-01-01,2006-11-19,EODHD,HCA1
+HLT,Hilton Hotels (before the 2007 buyout),1996-01-01,2007-10-24,EODHD,HLT1
+IR,Ingersoll-Rand (now Trane),1996-01-01,2020-03-02,EODHD,TT
+KG,King Pharmaceuticals,1996-01-01,2010-12-19,EODHD,KG_old
+KMI,Kinder Morgan Inc (before the 2007 buyout),1996-01-01,2007-05-30,EODHD,KMI1
+MIL,Millipore,1996-01-01,2010-07-14,EODHD,MIL_old1
+PARA,Paramount Global,1996-01-01,2025-08-07,EODHD,PARA_old2
