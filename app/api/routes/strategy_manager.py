@@ -2570,6 +2570,18 @@ def _roster_identity_map(
     }
 
 
+def _corrected_dividends(
+    result: BacktestResultV1, identities: Mapping[str, tuple[str, str]]
+) -> dict[str, list[date]]:
+    """Group the days of corrected dividends by stock."""
+    found: dict[str, list[date]] = {}
+    for x in result.price_corrections:
+        if x.kind == "dividend":
+            label = resolve_security_label(x.security_id, identities)
+            found.setdefault(label, []).append(x.session)
+    return found
+
+
 def _regime_benchmark_context(result: BacktestResultV1) -> dict[str, object] | None:
     pin = result.regime_benchmark
     if pin is None:
@@ -2663,6 +2675,11 @@ def _result_context(repo: BacktestRepository, run_id: str) -> dict[str, object]:
         "corrections": [
             (resolve_security_label(x.security_id, identities), x)
             for x in result.price_corrections
+            if x.kind != "dividend"
+        ],
+        "dividends": [
+            (label, len(days), min(days), max(days))
+            for label, days in _corrected_dividends(result, identities).items()
         ],
         "chosen_sources": [
             (resolve_security_label(x.security_id, identities), x)

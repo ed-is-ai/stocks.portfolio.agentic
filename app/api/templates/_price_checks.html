@@ -125,6 +125,23 @@
     </form>
   </details>
   {% endif %}
+  {% if f.status == "open" and f.factor is not none %}
+  <details class="dq-fix">
+    <summary class="sm-btn sm-btn-secondary">Correct dividends…</summary>
+    <form hx-post="/data-quality/prices/add?{{ here }}" hx-target="#price-checks" hx-swap="outerHTML"
+          hx-disabled-elt="find button">
+      <input type="hidden" name="ticker" value="{{ f.ticker }}">
+      <input type="hidden" name="change" value="dividends">
+      <label>Multiply the app's dividends by
+        <input type="number" name="amount" value="{{ f.factor }}" min="0" max="100" step="any" required class="form-control form-control-sm"></label>
+      <label>First day <input type="date" name="start" value="{{ f.start_date }}" required class="form-control form-control-sm"></label>
+      <label>Last day <input type="date" name="end" value="{{ f.end_date }}" required class="form-control form-control-sm"></label>
+      <label>Reason <input type="text" name="note" maxlength="500" required class="form-control form-control-sm"></label>
+      <p class="dq-note">This makes the app match the other source. Check that source is the right one first.</p>
+      <button type="submit" class="sm-btn sm-btn-primary">Correct and check again</button>
+    </form>
+  </details>
+  {% endif %}
   {% if f.status == "open" and f.kind in ("disagree", "jump") and f.comparisons %}
   <details class="dq-fix">
     <summary class="sm-btn sm-btn-secondary">Add a split or payout…</summary>
@@ -174,8 +191,32 @@
 
 {% endif %}
 
-{% if overrides %}
 <h3 id="price-overrides">Overrides</h3>
+<details class="dq-fix">
+  <summary class="sm-btn sm-btn-secondary">Add an override…</summary>
+  <form hx-post="/data-quality/prices/add?{{ here }}" hx-target="#price-checks" hx-swap="outerHTML"
+        hx-disabled-elt="find button">
+    <label>Stock <input type="text" name="ticker" maxlength="20" required autocapitalize="characters" class="form-control form-control-sm" placeholder="AAPL"></label>
+    <label>Change
+      <select name="change" required class="form-select form-select-sm">
+        <option value="">Choose…</option>
+        <option value="leave_out">Leave prices out</option>
+        <option value="EODHD">Use EODHD prices</option>
+        <option value="WIKI">Use WIKI prices</option>
+        <option value="dividends">Multiply its dividends</option>
+        <option value="split">Add a split</option>
+        <option value="payout">Add a payout</option>
+      </select></label>
+    <label>First day <input type="date" name="start" required class="form-control form-control-sm"></label>
+    <label>Last day <input type="date" name="end" class="form-control form-control-sm" aria-describedby="add-help"></label>
+    <label>Amount <input type="number" name="amount" min="0" max="1000" step="any" class="form-control form-control-sm" aria-describedby="add-help"></label>
+    <label>Reason <input type="text" name="note" maxlength="500" required class="form-control form-control-sm"></label>
+    <p class="dq-note" id="add-help">A split or payout happens on the first day; leave the last day empty.
+      Amount is what to multiply dividends by (0 removes them), new shares per old share, or $ per share.</p>
+    <button type="submit" class="sm-btn sm-btn-primary">Add and check</button>
+  </form>
+</details>
+{% if overrides %}
 <p class="dq-note">New backtests use the ones that are on. The stored prices and saved results never change.
   A split or payout added to EODHD or WIKI only matters to the comparison above and on dates that use that source.</p>
 <div class="table-responsive">
@@ -183,11 +224,11 @@
   <thead><tr><th>Stock</th><th>Change</th><th>Start</th><th>End</th><th>Reason</th><th>State</th><th>History</th></tr></thead>
   <tbody>
   {% for o in overrides %}
-    {% set dates = o.kind in ("leave_out", "use_source") %}
+    {% set dates = o.kind in ("leave_out", "use_source", "dividends") %}
     <tr id="override-{{ o.id }}"><td class="dq-sec-id">{{ o.ticker }}</td>
-      <td>{% if o.kind == "use_source" %}Use {{ o.source }} prices{% elif dates %}Leave prices out{% else %}{{ o.source }}: {% if o.kind == "split" %}{{ "%g"|format(o.amount) }}-for-1 split{% else %}${{ "%g"|format(o.amount) }} payout{% endif %}{% endif %}
+      <td>{% if o.kind == "use_source" %}Use {{ o.source }} prices{% elif o.kind == "dividends" %}Dividends × {{ "%g"|format(o.amount) }}{% elif dates %}Leave prices out{% else %}{{ o.source }}: {% if o.kind == "split" %}{{ "%g"|format(o.amount) }}-for-1 split{% else %}${{ "%g"|format(o.amount) }} payout{% endif %}{% endif %}
         {% if o.outdated %}<div class="dq-sec-disp">This stock's prices were replaced since.
-          {% if dates %}{{ "That source is still used" if o.kind == "use_source" else "The dates are still left out" }}: edit it to confirm or change them.{% else %}Not used: add it again if it is still needed.{% endif %}</div>{% endif %}</td>
+          {% if o.kind == "dividends" %}Not used: edit it to confirm it still applies.{% elif dates %}{{ "That source is still used" if o.kind == "use_source" else "The dates are still left out" }}: edit it to confirm or change them.{% else %}Not used: add it again if it is still needed.{% endif %}</div>{% endif %}</td>
       <td class="text-nowrap">{{ o.start_date }}</td>
       <td class="text-nowrap">{{ o.end_date if dates else "That day only" }}</td>
       <td>{{ o.reason or "None recorded" }}</td>

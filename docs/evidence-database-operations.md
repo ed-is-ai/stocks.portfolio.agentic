@@ -49,7 +49,8 @@ opens the evidence databases read-only. Everything the user decides lives in
 - `price_findings` holds the flags, replaced by every check. `price_decisions`
   says which ones the user settled; new prices for a stock reopen its flags.
 - `price_overrides` holds what backtests change: dates to leave out, dates to use
-  EODHD or WIKI for instead of the app, and splits or payouts to add. Each has a reason and a start and end date (a split or
+  EODHD or WIKI for instead of the app, dividends to correct, and splits or
+  payouts to add. Each has a reason and a start and end date (a split or
   payout has one day), and is turned on or off, never deleted. It keeps
   working when the flag it came from goes away. If a stock's prices are replaced,
   the next check marks its overrides: left-out dates and chosen sources still apply, but added
@@ -85,6 +86,16 @@ the app's days, and one day has one source. A new app backtest pins those prices
 in its run record, so a replay does not need the source's files. If the files no
 longer have them, the backtest is refused. Runs with different choices are not
 comparable, and the prepared monthly scans do not change.
+
+"Dividends look wrong" lists dividends that differ from another source by more than
+5%, or that the app does not have. When a company spins off part of itself, Yahoo
+records an odd split (1.324 for AT&T in 2022) but may not adjust earlier dividends,
+so the app shows them that many times too high. EODHD sometimes makes the same
+mistake or the opposite one, so WIKI is believed over it. Correcting multiplies the
+app's dividends between two days (0 removes them) and belongs to one price revision.
+A backtest pins what each one paid.
+
+"Add an override" does any of this for a stock without a flag.
 
 The checks compare tickers, not company names, so a wrong company whose prices
 start in time, trade normally and match the second source is not flagged.
