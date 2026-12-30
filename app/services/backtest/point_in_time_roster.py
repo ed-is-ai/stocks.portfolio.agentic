@@ -31,6 +31,8 @@ from app.services.index_membership.sp500_import import INDEX_ID
 from app.services.index_membership.ticker_companies import (
     TickerCompany,
     load_companies,
+    load_renames,
+    rename_intervals,
     split_interval,
 )
 from app.services.index_membership.wiki_link import (
@@ -61,11 +63,13 @@ def point_in_time_rows(
     overrides: Sequence[Override],
     yf_spans: Spans | None = None,
     companies: Sequence[TickerCompany] = (),
+    renames: Mapping[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
     """Return one roster row per ticker and the exits kept for continuity.
 
-    A listed company that shared its ticker with another gets a row of its own
-    (gh-151); only the rest of the ticker's intervals follow the rules below.
+    A renamed company is one row under its new ticker. A company listed with its
+    own prices gets a row of its own (gh-151); only the rest of the ticker's
+    intervals follow the rules below.
 
     ``events`` is keyed by ``security_key``. Every interval up to the last one
     ended by an exit that a later same-ticker interval follows is dropped (the
@@ -75,6 +79,7 @@ def point_in_time_rows(
     ``(ticker, exit_date)`` is reported.
     """
     yf = yf_spans or {}
+    intervals = rename_intervals(intervals, renames or {})
     trades_after = spans_trade_after((wiki_spans, yf))
     rows, continuity = [], []
     for company in companies:
@@ -237,6 +242,7 @@ class PointInTimeRosterSourceAdapter:
         *,
         price_db: Path | None = None,
         companies_path: Path | None = None,
+        renames_path: Path | None = None,
         since: date = DEFAULT_SINCE,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -245,6 +251,7 @@ class PointInTimeRosterSourceAdapter:
         self._overrides_path = overrides_path
         self._price_db = price_db
         self._companies_path = companies_path
+        self._renames_path = renames_path
         self._since = since
         self._clock = clock
 
@@ -285,6 +292,7 @@ class PointInTimeRosterSourceAdapter:
             ()
             if self._companies_path is None
             else load_companies(self._companies_path),
+            None if self._renames_path is None else load_renames(self._renames_path),
         )
         return RosterSourcePayloadV1.build(
             source=RosterSource.SP500_POINT_IN_TIME,

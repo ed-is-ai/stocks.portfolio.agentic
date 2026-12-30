@@ -106,13 +106,25 @@ A backtest pins what each one paid.
 The checks compare tickers, not company names, so a wrong company whose prices
 start in time, trade normally and match the second source is not flagged.
 
-## Companies that shared a ticker
+## Companies Yahoo no longer has, or that shared a ticker
 
 A ticker can pass from one company to another, and Yahoo keeps only the company
 that uses it now. `config/ticker_companies.csv` lists each earlier company, the
 dates its shares used the ticker and where its own prices are. The stock list
 then holds it as a separate stock, named `TICKER@` plus its last day
 (`DELL@20131029`), so its prices never mix with the later company's.
+
+The same list holds index members since 2000 that Yahoo dropped after a takeover or
+bankruptcy. A few start late or stop early because their prices do. Citrix and
+21st Century Fox class A need two sources, so each is two stocks joined at 27 March
+2018. A position held across that day is closed at the last price.
+
+A company that only changed ticker is in `config/renamed_tickers.csv` instead. Its
+old index dates join the stock under its present ticker (`FB` becomes `META`).
+
+EODHD sometimes lists a split its prices already include. Copying leaves those out
+when the adjusted price shows it, and `SPLIT_FIXES` holds the faults it cannot
+show.
 
 Copy the histories into the local price archive first, and again after any new
 WIKI import, giving the folders of downloaded EODHD files (the last one wins):

@@ -13,8 +13,10 @@ from app.services.backtest.point_in_time_roster import point_in_time_rows
 from app.services.index_membership.ticker_companies import (
     COMPANIES_PATH,
     TickerCompany,
+    _split_ratios,
     copy_histories,
     load_companies,
+    load_renames,
     split_interval,
 )
 from tests.backtest.point_in_time_sources import event, interval
@@ -96,6 +98,55 @@ def test_copied_history_is_as_traded_and_stops_with_the_company(tmp_path: Path) 
         ("2013-10-25", 11.0, 200.0, 0.0, 2.0),
         ("2013-10-28", 11.0, 200.0, 0.5, 1.0),
     ]
+
+
+def test_renamed_company_is_one_stock_with_all_its_index_dates() -> None:
+    spells = [
+        interval("FB", "2013-12-23", "2022-06-09"),
+        interval("META", "2022-06-09", None),
+        interval("IAC", "2006-12-01", "2008-08-21"),
+        interval("MTCH", "2021-09-20", None),
+        interval("CPRI", "2016-01-04", "2020-05-12"),
+        interval("KORS", "2013-11-13", "2018-09-19"),
+    ]
+    exits = {
+        "FB@2013-12-23": event("FB", "2013-12-23", "2022-06-09", "acquisition", 1.0)
+    }
+
+    rows, _ = point_in_time_rows(
+        spells, exits, {}, [], renames={"FB": "META", "IAC": "MTCH", "KORS": "CPRI"}
+    )
+
+    assert [(r["symbol"], r["membership_intervals"]) for r in rows] == [
+        ("CPRI", [["2013-11-13", "2020-05-12"]]),
+        ("META", [["2013-12-23", None]]),
+        ("MTCH", [["2006-12-01", "2008-08-21"], ["2021-09-20", None]]),
+    ]
+    assert all(r["terminal_exit"] is None for r in rows)
+
+
+def test_split_already_in_the_prices_is_not_applied_again() -> None:
+    def day(when: str, close: float, adjusted: float) -> dict[str, object]:
+        return {"date": when, "close": close, "adjusted_close": adjusted}
+
+    real = [day("2001-05-10", 40.0, 20.0), day("2001-05-14", 20.0, 20.0)]
+    already = [day("2001-05-10", 20.0, 20.0), day("2001-05-14", 20.2, 20.2)]
+    split = [{"date": "2001-05-14", "split": "2.000000/1.000000"}]
+    assert _split_ratios("ANY", real, split) == {"2001-05-14": 2.0}
+    assert _split_ratios("ANY", already, split) == {}
+
+    # The split day itself has no price, so the next day carries it.
+    weekend = [{"date": "2001-05-12", "split": "2.000000/1.000000"}]
+    assert _split_ratios("ANY", real, weekend) == {"2001-05-14": 2.0}
+    assert _split_ratios("RTN", already, split) == {"2001-05-14": 1.0}
+
+
+def test_rename_list_loads_and_refuses_a_chain(tmp_path: Path) -> None:
+    assert load_renames()["FB"] == "META"
+    chain = tmp_path / "renames.csv"
+    chain.write_text("old_ticker,new_ticker\nHCP,PEAK\nPEAK,DOC\n")
+    with pytest.raises(ValueError, match="more than once"):
+        load_renames(chain)
 
 
 def test_company_list_loads_and_refuses_overlaps(tmp_path: Path) -> None:
