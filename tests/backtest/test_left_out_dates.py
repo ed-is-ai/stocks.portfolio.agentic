@@ -205,7 +205,7 @@ def test_runs_with_different_left_out_dates_are_not_comparable(tmp_path: Path) -
             "execution_contract_digest",
             "universe_selection",
         )
-    ) | {"price_corrections": ()}
+    ) | {"price_corrections": (), "source_prices": ()}
     version = "run_input_manifest.v1"
     plain = SimpleNamespace(**same, manifest_version=version, left_out_dates=())
     cut = SimpleNamespace(

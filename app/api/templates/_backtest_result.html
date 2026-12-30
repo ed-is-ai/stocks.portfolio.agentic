@@ -61,6 +61,14 @@
         </ul>
       </dd>
       {% endif %}
+      {% if chosen_sources %}
+      <dt class="col-sm-3">Prices from another source</dt>
+      <dd class="col-sm-9">
+        <ul class="mb-0 ps-3">
+          {% for label, x in chosen_sources %}<li>{{ label }}: {{ x.source }}, {{ x.start }} to {{ x.end }}</li>{% endfor %}
+        </ul>
+      </dd>
+      {% endif %}
       <dt class="col-sm-3">Parameters</dt>
       <dd class="col-sm-9">{%- if tuning_parameters is none -%}(defaults)
         {%- else -%}{% for key, value in tuning_parameters|dictsort %}{{ key }}={{ value }}{% if not loop.last %}, {% endif %}{% else %}(universe selection only){% endfor %}

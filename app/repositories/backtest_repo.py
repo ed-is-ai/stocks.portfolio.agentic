@@ -131,6 +131,7 @@ if TYPE_CHECKING:
     from app.services.backtest.run_input_manifest import (
         LeftOutDatesV1,
         PriceCorrectionV1,
+        SourcePricesV1,
     )
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -1509,7 +1510,7 @@ reads as unverified until the Result is opened or the startup backfill runs.
 ``tests/backtest/test_backtest_repo_comparison.py`` pins the verification
 source to :data:`RESULT_VERIFIER_SOURCE_DIGEST` as a reminder."""
 RESULT_VERIFIER_SOURCE_DIGEST = (
-    "3c7e9d3783562878166500e64da5473cf29f1ce041406c236abafdcb99621371"
+    "7ab1ff5b1710d5f0eb9d801c03203e6db4624072f9404a022e0adcd675cfe1f6"
 )
 """sha256 of the verification source that :data:`RESULT_VERIFIER_VERSION`
 versions; update it together with a version bump (drift-guard test)."""
@@ -1651,6 +1652,7 @@ class _StrategyRunRow:
     regime_benchmark: "RegimeBenchmarkPinV1 | None" = None
     left_out_dates: "tuple[LeftOutDatesV1, ...]" = ()
     price_corrections: "tuple[PriceCorrectionV1, ...]" = ()
+    source_prices: "tuple[SourcePricesV1, ...]" = ()
 
 
 @dataclass(frozen=True)
@@ -1772,6 +1774,7 @@ class BacktestResultV1:
     regime_benchmark: "RegimeBenchmarkPinV1 | None" = None
     left_out_dates: "tuple[LeftOutDatesV1, ...]" = ()
     price_corrections: "tuple[PriceCorrectionV1, ...]" = ()
+    source_prices: "tuple[SourcePricesV1, ...]" = ()
     initial_entry_selection: InitialEntrySelectionV1 | None = None
     candidate_audit_summary: BacktestCandidateAuditSummaryV1 | None = None
 
@@ -1812,6 +1815,7 @@ class BacktestResultSummaryV1:
     equity_point_count: int = 0
     left_out_dates: "tuple[LeftOutDatesV1, ...]" = ()
     price_corrections: "tuple[PriceCorrectionV1, ...]" = ()
+    source_prices: "tuple[SourcePricesV1, ...]" = ()
 
 
 @dataclass(frozen=True)
@@ -5474,6 +5478,7 @@ class BacktestRepository:
             regime_benchmark=run.regime_benchmark,
             left_out_dates=run.left_out_dates,
             price_corrections=run.price_corrections,
+            source_prices=run.source_prices,
             metrics=metrics,
             metric_availability=_summary_availability(metrics),
             completed_at=completed_at,
@@ -5728,6 +5733,12 @@ class BacktestRepository:
                 False,
                 ComparisonIneligibleReason.EVIDENCE_DIGEST_MISMATCH,
                 "Backtests use different added splits or payouts",
+            )
+        if set(left_result.source_prices) != set(right_result.source_prices):
+            return ComparisonEligibilityV1(
+                False,
+                ComparisonIneligibleReason.EVIDENCE_DIGEST_MISMATCH,
+                "Backtests use different price sources for some dates",
             )
         return self._compare_eligible_results(left_result, right_result)
 
@@ -8235,6 +8246,7 @@ class BacktestRepository:
             regime_benchmark=strategy_run.regime_benchmark,
             left_out_dates=strategy_run.left_out_dates,
             price_corrections=strategy_run.price_corrections,
+            source_prices=strategy_run.source_prices,
             initial_entry_selection=initial_entry_selection,
             candidate_audit_summary=candidate_audit_summary,
         )
@@ -8579,6 +8591,7 @@ class BacktestRepository:
             else None,
             left_out_dates=() if parsed is None else parsed.left_out_dates,
             price_corrections=() if parsed is None else parsed.price_corrections,
+            source_prices=() if parsed is None else parsed.source_prices,
         )
 
     @staticmethod

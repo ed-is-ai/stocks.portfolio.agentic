@@ -248,6 +248,34 @@ class PriceCorrectionV1(_RunInputModel):
     counted_twice: bool = False
 
 
+type SourceRowV1 = tuple[
+    date, Decimal, Decimal, Decimal, Decimal, Decimal, Decimal, Decimal
+]
+
+
+class SourcePricesV1(_RunInputModel):
+    """One pinned range where a run uses another source's prices (gh-151).
+
+    The prices are kept here, so a replay needs neither the source's files nor
+    the choice that is saved now.
+    """
+
+    security_id: NonEmpty
+    source: Literal["EODHD", "WIKI"]
+    start: date
+    end: date
+    #: Day, open, high, low, close, volume, payout and split ratio (1 for none),
+    #: all as traded that day.
+    rows: Annotated[tuple[SourceRowV1, ...], Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def _rows_in_range(self) -> "SourcePricesV1":
+        days = [row[0] for row in self.rows]
+        if days != sorted(set(days)) or days[0] < self.start or days[-1] > self.end:
+            raise ValueError("source prices must be in order and inside their dates")
+        return self
+
+
 class RunInputManifestV1(_RunInputModel):
     """One Backtest Run's complete, canonically pinned replay identity.
 
@@ -303,6 +331,9 @@ class RunInputManifestV1(_RunInputModel):
 
     #: Pinned splits and payouts the user added, likewise omitted when empty.
     price_corrections: tuple[PriceCorrectionV1, ...] = ()
+
+    #: Pinned prices of another source the user chose, likewise omitted when empty.
+    source_prices: tuple[SourcePricesV1, ...] = ()
 
     @field_validator("detector_source_digests")
     @classmethod
@@ -369,6 +400,18 @@ class RunInputManifestV1(_RunInputModel):
             raise ValueError("price_corrections must be unique")
         return self
 
+    @model_validator(mode="after")
+    def _source_prices_of_pinned_securities(self) -> "RunInputManifestV1":
+        ranges = sorted(self.source_prices, key=lambda x: (x.security_id, x.start))
+        if not {x.security_id for x in ranges} <= {
+            item.security_id for item in self.securities
+        }:
+            raise ValueError("source_prices must name pinned securities")
+        for before, after in zip(ranges, ranges[1:]):
+            if before.security_id == after.security_id and before.end >= after.start:
+                raise ValueError("source_prices must not overlap")
+        return self
+
     def canonical_payload(self) -> dict[str, object]:
         """Return the flat, sorted mapping every digest is computed over.
 
@@ -388,6 +431,7 @@ class RunInputManifestV1(_RunInputModel):
                 "terminal_exits",
                 "left_out_dates",
                 "price_corrections",
+                "source_prices",
             },
         )
         payload["detector_source_digests"] = [
@@ -419,6 +463,13 @@ class RunInputManifestV1(_RunInputModel):
                 for item in sorted(
                     self.price_corrections,
                     key=lambda x: (x.security_id, x.session, x.kind),
+                )
+            ]
+        if self.source_prices:
+            payload["source_prices"] = [
+                item.model_dump(mode="json")
+                for item in sorted(
+                    self.source_prices, key=lambda x: (x.security_id, x.start)
                 )
             ]
         return payload
@@ -794,6 +845,7 @@ def build_run_input_manifest(
     terminal_exits: tuple[TerminalExitV1, ...] = (),
     left_out_dates: tuple[LeftOutDatesV1, ...] = (),
     price_corrections: tuple[PriceCorrectionV1, ...] = (),
+    source_prices: tuple[SourcePricesV1, ...] = (),
 ) -> RunInputManifestV1:
     """Resolve, verify, and canonically bind one Run's complete input identity.
 
@@ -909,6 +961,7 @@ def build_run_input_manifest(
         terminal_exits=terminal_exits,
         left_out_dates=left_out_dates,
         price_corrections=price_corrections,
+        source_prices=source_prices,
     )
 
 
@@ -920,6 +973,7 @@ __all__ = [
     "PROTOCOL_SCHEMA_VERSION",
     "PinnedSecurityEvidenceV1",
     "PriceCorrectionV1",
+    "SourcePricesV1",
     "RUN_INPUT_MANIFEST_VERSION",
     "RUN_INPUT_MANIFEST_V2_VERSION",
     "RunInputManifestError",

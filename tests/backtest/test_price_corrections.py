@@ -1,7 +1,9 @@
 """gh-151: backtests use the splits and payouts the user added."""
 
+import gzip
 import json
 import sqlite3
+from collections.abc import Iterator
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -10,17 +12,25 @@ from typing import TypeGuard
 
 import pandas as pd
 import pytest
+from fastapi.testclient import TestClient
 
+import app.api.routes.price_checks as routes
 import app.services.backtest.backtest_launch_service as launch
 import app.services.backtest.worker as worker_module
+import app.services.price_checks as checks
 import tests.backtest.test_backtest_worker as worker_tests
+from app.api.app import app
 from app.repositories.backtest_repo import (
     BacktestRepository,
     BacktestResultV1,
     ComparisonIneligibleReason,
 )
 from app.repositories.historical_price_repo import HistoricalPriceRepository
-from app.repositories.price_checks_repo import PriceChecksRepository, PriceFix
+from app.repositories.price_checks_repo import (
+    PriceChecksRepository,
+    PriceFinding,
+    PriceFix,
+)
 from app.services.backtest.backtest_engine import DividendAppliedEventV1
 from app.services.backtest.historical_price_evidence import (
     HistoricalEvidenceRequest,
@@ -30,6 +40,7 @@ from app.services.backtest.market_planes import HistoricalMarketPlanes
 from app.services.backtest.price_corrections import resolve
 from app.services.backtest.run_input_manifest import (
     PriceCorrectionV1,
+    SourcePricesV1,
     read_run_input_manifest,
 )
 from tests.backtest.test_point_in_time_runs import _manifest as _run_manifest
@@ -109,6 +120,7 @@ def _run(
     prices: HistoricalPriceRepository,
     revision: str,
     corrections: tuple[PriceCorrectionV1, ...] = (),
+    chosen: tuple[SourcePricesV1, ...] = (),
 ) -> BacktestResultV1:
     folder.mkdir()
     repo = worker_tests._repo(folder / "backtest.db")
@@ -117,7 +129,7 @@ def _run(
         start_month="2026-06",
         end_month="2026-06",
         parameters={"watch_security_id": STOCK, "fixed_shares": 4},
-    ).model_copy(update={"price_corrections": corrections})
+    ).model_copy(update={"price_corrections": corrections, "source_prices": chosen})
     worker_tests._enqueue(repo, manifest)
     claim = repo.claim_next_strategy_job()
     assert claim is not None
@@ -284,7 +296,11 @@ def test_runs_with_different_corrections_are_not_comparable(tmp_path: Path) -> N
             "universe_selection",
         )
     )
-    same |= {"manifest_version": "run_input_manifest.v1", "left_out_dates": ()}
+    same |= {
+        "manifest_version": "run_input_manifest.v1",
+        "left_out_dates": (),
+        "source_prices": (),
+    }
     item = PriceCorrectionV1(
         security_id=STOCK, session=DAY, kind="payout", amount=Decimal(10)
     )
@@ -293,3 +309,244 @@ def test_runs_with_different_corrections_are_not_comparable(tmp_path: Path) -> N
     assert repo._compare_verified_results(fixed, fixed).eligible  # type: ignore[arg-type]
     verdict = repo._compare_verified_results(plain, fixed)  # type: ignore[arg-type]
     assert verdict.reason is ComparisonIneligibleReason.EVIDENCE_DIGEST_MISMATCH
+    chosen = SimpleNamespace(
+        **same | {"source_prices": (_chosen(DAY, DAY, 60.0),)}, price_corrections=()
+    )
+    assert repo._compare_verified_results(chosen, chosen).eligible  # type: ignore[arg-type]
+    verdict = repo._compare_verified_results(plain, chosen)  # type: ignore[arg-type]
+    assert verdict.reason is ComparisonIneligibleReason.EVIDENCE_DIGEST_MISMATCH
+
+
+def _chosen(
+    start: date, end: date, before: float, after: float = 60.0, **on_day: float
+) -> SourcePricesV1:
+    """EODHD's as-traded prices: ``before`` until DAY and ``after`` from then on."""
+    rows = []
+    for day in SESSIONS:
+        if start <= day <= end:
+            price = Decimal(str(before if day < DAY else after))
+            extra = on_day if day == DAY else {}
+            payout = Decimal(str(extra.get("payout", 0)))
+            split = Decimal(str(extra.get("split", 1)))
+            volume = Decimal(1_000)
+            rows.append((day, price, price, price, price, volume, payout, split))
+    return SourcePricesV1(
+        security_id=STOCK, source="EODHD", start=start, end=end, rows=tuple(rows)
+    )
+
+
+@pytest.mark.parametrize(
+    ("wrong", "right", "chosen"),
+    [
+        # The app's price is wrong until DAY; the source has it right.
+        ((45.0, {}), (60.0, {}), _chosen(SESSIONS[0], SESSIONS[7], 60.0)),
+        # The app misses a 2-for-1 split, or lists one that never happened.
+        (
+            (120.0, {"early": 1.0}),
+            (60.0, {"split": 2.0, "early": 0.5}),
+            _chosen(SESSIONS[6], SESSIONS[10], 120.0, split=2),
+        ),
+        (
+            (120.0, {"early": 1.0}),
+            (60.0, {"split": 2.0, "early": 0.5}),
+            _chosen(DAY, DAY, 120.0, split=2),
+        ),
+        (
+            (30.0, {"split": 2.0, "early": 0.5}),
+            (60.0, {"early": 1.0}),
+            _chosen(SESSIONS[6], SESSIONS[10], 60.0),
+        ),
+        # A payout the app misses, before a later 4-for-1 split.
+        (
+            (70.0, {"late": 4.0}),
+            (70.0, {"late": 4.0, "dividend": 2.5}),
+            _chosen(SESSIONS[6], SESSIONS[10], 280.0, 240.0, payout=10),
+        ),
+        # A dividend the app has and the source does not is dropped.
+        (
+            (70.0, {"dividend": 10.0}),
+            (70.0, {}),
+            _chosen(SESSIONS[6], SESSIONS[10], 70.0),
+        ),
+    ],
+)
+def test_a_run_on_a_chosen_source_equals_one_with_those_prices(
+    wrong: tuple[float, dict[str, float]],
+    right: tuple[float, dict[str, float]],
+    chosen: SourcePricesV1,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker_tests._patch_strategy_resolution(monkeypatch)
+    prices = worker_tests._price_repo(tmp_path)
+    bad = _commit(prices, wrong[0], **wrong[1])
+    good = _commit(prices, right[0], **right[1])
+    access = prices.open_read(bad)
+    access.source_prices = (chosen,)
+    for through in (SESSIONS[7], DAY, SESSIONS[-1]):
+        for limit in (3, 100):
+            seen = [
+                [
+                    (r.session, r.open, r.high, r.low, r.close, r.volume)
+                    for r in HistoricalMarketPlanes.from_bounded_evidence(
+                        handle.bounded(through=through, limit=limit)
+                    ).split_continuous_as_of(through)
+                ]
+                for handle in (access, prices.open_read(good))
+            ]
+            assert seen[0] == seen[1]
+
+    run = _run(tmp_path / "bad", prices, bad, chosen=(chosen,))
+    expected = _run(tmp_path / "good", prices, good)
+    assert [p.total_equity_base for p in run.equity_curve] == [
+        p.total_equity_base for p in expected.equity_curve
+    ]
+    assert [e.kind for e in run.events] == [e.kind for e in expected.events]
+    assert [e.per_share_amount for e in run.events if _is_dividend(e)] == [
+        e.per_share_amount for e in expected.events if _is_dividend(e)
+    ]
+    assert run.source_prices == (chosen,)
+
+
+def test_the_run_record_keeps_source_prices_and_omits_an_empty_list() -> None:
+    base = _run_manifest()
+    assert "source_prices" not in json.loads(base.canonical_json())
+    item = _chosen(EARLY, DAY, 60.1).model_copy(
+        update={"security_id": base.securities[0].security_id}
+    )
+    values = base.model_dump(mode="python")
+    kept = type(base).model_validate(values | {"source_prices": (item,)})
+    again = read_run_input_manifest(kept.canonical_json())
+    assert again.source_prices == (item,)
+    assert again.digest() == kept.digest() != base.digest()
+    stray = item.model_copy(update={"security_id": "not-in-run"})
+    for bad in ((item, item), (stray,)):
+        with pytest.raises(ValueError):
+            type(base).model_validate(values | {"source_prices": bad})
+
+
+@pytest.fixture
+def screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple[TestClient, PriceChecksRepository, HistoricalPriceRepository, str]]:
+    """The Past prices screen over a stock whose 2-for-1 split the app missed."""
+    folder = tmp_path / "eodhd"
+    folder.mkdir()
+
+    def write(kind: str, rows: list[dict[str, object]]) -> None:
+        body = gzip.compress(json.dumps(rows).encode())
+        (folder / f"X.{kind}.json.gz").write_bytes(body)
+
+    write(
+        "eod",
+        [
+            {
+                "date": str(day),
+                **dict.fromkeys(("open", "high", "low"), 120 if day < DAY else 60),
+                "close": 120 if day < DAY else 60,
+                "adjusted_close": 60,
+                "volume": 2_000 if day < DAY else 1_000,
+            }
+            for day in SESSIONS
+            if day != SESSIONS[1]
+        ],
+    )
+    write("splits", [{"date": str(DAY), "split": "2.000000/1.000000"}])
+    write("div", [{"date": str(LATE), "unadjustedValue": 0.75}])
+    prices = worker_tests._price_repo(tmp_path)
+    revision = _commit(prices, 120.0)
+    path = tmp_path / "checks.db"
+    repo = PriceChecksRepository(lambda: sqlite3.connect(path))
+    repo.ensure_schema()
+    repo.claim_run()
+    finding = PriceFinding(
+        security_id=STOCK,
+        kind="disagree",
+        ticker="X",
+        data_revision=revision,
+        start_date=DAY,
+        end_date=DAY,
+        summary="Returns differ.",
+    )
+    repo.finish_run([finding], 1, 1)
+    ever = ((pd.Timestamp("2026-06-01"), pd.Timestamp("2099-01-01")),)
+    member = checks.Member(STOCK, "X", revision, ever)
+    monkeypatch.setattr(checks, "_member", lambda _: member)
+    monkeypatch.setattr(checks, "_price_store", lambda: prices)
+    monkeypatch.setattr(checks, "EODHD_PRICE_DIRS", (folder,))
+    monkeypatch.setattr(checks, "WIKI_PRICES_DB", tmp_path / "none.db")
+    monkeypatch.setattr(launch, "PRICE_CHECKS_DB", path)
+    monkeypatch.setattr(launch, "open_repository", lambda: repo)
+    app.dependency_overrides[routes.open_repository] = lambda: repo
+    yield TestClient(app, client=("127.0.0.1", 50000)), repo, prices, revision
+    del app.dependency_overrides[routes.open_repository]
+
+
+def test_choosing_a_source_on_a_flag_reaches_the_next_run(
+    screen: tuple[TestClient, PriceChecksRepository, HistoricalPriceRepository, str],
+) -> None:
+    client, repo, prices, revision = screen
+    form = {
+        "security_id": STOCK,
+        "finding_kind": "disagree",
+        "data_revision": revision,
+        "source": "EODHD",
+        "start": str(SESSIONS[6]),
+        "end": str(LATE),
+        "note": "app missed a split",
+    }
+    url = "/data-quality/prices/source"
+    for bad, message in (
+        ({"start": str(SESSIONS[0])}, "EODHD has no X price on 1 of 13 days"),
+        ({"source": "WIKI"}, "WIKI has no X price on 7 of 7 days"),
+        ({"start": "2020-01-01", "end": "2020-01-02"}, "app has no X prices"),
+        ({"note": " "}, "say why"),
+        ({"source": "App", "note": ""}, "say why"),
+    ):
+        assert message in client.post(url, data=form | bad).text
+    assert repo.overrides() == []
+
+    assert "Use EODHD prices" in client.post(url, data=form).text
+    assert repo.findings() == []
+    securities = worker_tests._manifest(
+        revision=revision, start_month="2026-06", end_month="2026-06", parameters={}
+    ).securities
+    (item,) = launch.pinned_source_prices(prices, securities, "2026-06")
+    found = {row[0]: row[1:] for row in item.rows}
+    day_before = found[SESSIONS[7]]
+    # Volume goes back to shares as they were that day.
+    assert (day_before[3], day_before[4]) == (120, 1_000)
+    assert (found[DAY][6], found[LATE][5]) == (2, Decimal("0.75"))
+    assert launch.pinned_source_prices(prices, securities, "2026-05") == ()
+
+    (choice,) = repo.overrides()
+    edit = {"override_id": str(choice.id), "note": "shorter"}
+    dates = {"start": str(SESSIONS[6]), "end": str(DAY)}
+    edit_url = "/data-quality/prices/override/edit"
+    client.post(edit_url, data=edit | dates)
+    assert repo.overrides()[0].end_date == DAY
+    refused = client.post(edit_url, data=edit | dates | {"start": str(SESSIONS[0])})
+    assert "EODHD has no X price" in refused.text
+    assert repo.overrides()[0].start_date == SESSIONS[6]
+    off = {"override_id": str(choice.id), "enabled": "false", "note": "x"}
+    client.post("/data-quality/prices/override", data=off)
+    assert launch.pinned_source_prices(prices, securities, "2026-06") == ()
+
+
+def test_choosing_the_app_marks_the_flag_fine(
+    screen: tuple[TestClient, PriceChecksRepository, HistoricalPriceRepository, str],
+) -> None:
+    client, repo, _, revision = screen
+    form = {
+        "security_id": STOCK,
+        "finding_kind": "disagree",
+        "data_revision": revision,
+        "source": "App",
+        "start": str(DAY),
+        "end": str(DAY),
+        "note": "a real payout",
+    }
+    client.post("/data-quality/prices/source", data=form)
+    (finding,) = repo.findings()
+    assert (finding.status, finding.note) == ("ok", "Use the app's: a real payout")
+    assert repo.overrides() == []

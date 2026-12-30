@@ -82,6 +82,7 @@ from app.services.backtest.run_input_manifest import (
     PriceCorrectionV1,
     RunInputManifestError,
     SettlingExitType,
+    SourcePricesV1,
     TerminalExitV1,
     build_run_input_manifest,
 )
@@ -116,7 +117,7 @@ from app.services.backtest.trading_calendar import (
     CalendarContractError,
     TradingCalendar,
 )
-from app.services.price_checks import open_repository
+from app.services.price_checks import open_repository, source_prices
 
 #: The only currency pair v1 needs to resolve -- ``base_currency`` and every
 #: evidence ``currency`` are both closed to ``{"GBP", "USD"}`` (the same
@@ -344,6 +345,35 @@ def pinned_price_corrections(
         finally:
             access.close()
     return tuple(found)
+
+
+def pinned_source_prices(
+    prices: HistoricalPriceRepository,
+    securities: tuple[PinnedSecurityEvidenceV1, ...],
+    end_month: str,
+) -> tuple[SourcePricesV1, ...]:
+    """Pin the prices of the sources the user chose for some dates (gh-151).
+
+    Dates before the run count too: they change the history it looks back on.
+    Raises ``ValueError`` when a chosen source no longer has those prices, rather
+    than quietly using the app's.
+    """
+    if not PRICE_CHECKS_DB.exists():
+        return ()
+    last = _month_after(end_month) - timedelta(days=1)
+    revisions = {item.security_id: item.price_revision for item in securities}
+    repo = open_repository()
+    found = (
+        source_prices(
+            prices.get(revisions[o.security_id]), o, repo.fixes(), through=last
+        )
+        for o in repo.overrides()
+        if o.enabled
+        and o.kind == "use_source"
+        and o.security_id in revisions
+        and o.start_date <= last
+    )
+    return tuple(item for item in found if item is not None)
 
 
 @dataclass(frozen=True)
@@ -765,8 +795,11 @@ class BacktestLaunchService:
                     command.start_month,
                     command.end_month,
                 ),
+                source_prices=pinned_source_prices(
+                    self._historical_price_repo, securities, command.end_month
+                ),
             )
-        except (RunInputManifestError, EvidenceMissingError) as exc:
+        except (RunInputManifestError, EvidenceMissingError, ValueError) as exc:
             raise BacktestLaunchValidationError(
                 (LaunchFieldError("form", str(exc)),)
             ) from exc
