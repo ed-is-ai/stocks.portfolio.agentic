@@ -61,6 +61,14 @@
         </ul>
       </dd>
       {% endif %}
+      {% if dividends %}
+      <dt class="col-sm-3">Corrected dividends</dt>
+      <dd class="col-sm-9">
+        <ul class="mb-0 ps-3">
+          {% for label, count, start, end in dividends %}<li>{{ label }}: {{ count }}, {{ start }} to {{ end }}</li>{% endfor %}
+        </ul>
+      </dd>
+      {% endif %}
       {% if chosen_sources %}
       <dt class="col-sm-3">Prices from another source</dt>
       <dd class="col-sm-9">

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from datetime import date
 from decimal import Decimal
 from typing import TYPE_CHECKING, Mapping
 
@@ -22,8 +23,10 @@ if TYPE_CHECKING:
     from app.repositories.price_checks_repo import PriceFix
 
 _PRICES = ("open", "high", "low", "close")
-_ACTION = {"split": "split", "payout": "dividend"}
-_ROW_COLUMN = {"split": "stock_splits", "payout": "dividends"}
+_ACTION = {"split": "split", "payout": "dividend", "dividend": "dividend"}
+_ROW_COLUMN = {"split": "stock_splits", "payout": "dividends", "dividend": "dividends"}
+#: Splits first: dividends and payouts are stored divided by every split after them.
+_ORDER = ("split", "dividend", "payout")
 
 
 def _number(value: object) -> float:
@@ -60,6 +63,46 @@ def resolve(access: HistoricalEvidenceReadHandle, fix: PriceFix) -> PriceCorrect
     )
 
 
+def resolve_dividends(
+    access: HistoricalEvidenceReadHandle, start: date, end: date, factor: float
+) -> tuple[PriceCorrectionV1, ...]:
+    """Turn "multiply its dividends by" into what each one really paid.
+
+    ``access`` must already have the run's added splits.
+    """
+    days = {
+        date.fromisoformat(str(action["session"]))
+        for action in access.bounded(through=end).actions
+        if action["action_type"] == "dividend"
+    }
+    return tuple(
+        PriceCorrectionV1(
+            security_id=access.security_id,
+            session=day,
+            kind="dividend",
+            amount=round(action.value * Decimal(str(factor)), 8),
+        )
+        for day in sorted(days)
+        if start <= day <= end
+        for action in access.actions_on(day)
+        if action.action_type == "dividend"
+    )
+
+
+def scale_dividends(
+    evidence: StoredHistoricalEvidence, start: date, end: date, factor: float
+) -> StoredHistoricalEvidence:
+    """Return ``evidence`` with the dividends of some dates multiplied."""
+    actions = tuple(
+        {**a, "value": (_number(a["value"]) * factor).hex()}
+        if a["action_type"] == "dividend"
+        and str(start) <= str(a["session"]) <= str(end)
+        else a
+        for a in evidence.actions
+    )
+    return replace(evidence, actions=actions)
+
+
 def _factor(item: PriceCorrectionV1) -> float:
     """What stored prices and dividends before a split must be multiplied by."""
     return float(item.amount) if item.counted_twice else 1 / float(item.amount)
@@ -68,7 +111,7 @@ def _factor(item: PriceCorrectionV1) -> float:
 def _with_action(
     actions: tuple[Mapping[str, object], ...], item: PriceCorrectionV1, value: float
 ) -> tuple[Mapping[str, object], ...]:
-    """Put one correction among stored actions; a payout adds to a dividend."""
+    """Put one correction among stored actions; only a payout adds to one there."""
     key = (item.session.isoformat(), _ACTION[item.kind])
     kept = []
     for action in actions:
@@ -84,7 +127,8 @@ def _with_action(
             scaled = (_number(action["value"]) * _factor(item)).hex()
             action = {**action, "value": scaled}
         kept.append(action)
-    kept.append({"session": key[0], "action_type": key[1], "value": value.hex()})
+    if value:
+        kept.append({"session": key[0], "action_type": key[1], "value": value.hex()})
     return tuple(sorted(kept, key=lambda a: (str(a["session"]), str(a["action_type"]))))
 
 
@@ -95,7 +139,7 @@ def _corrected_row(
     if str(row["session"]) == day and column in row:
         already = _number(row[column]) if item.kind == "payout" else 0.0
         return {**row, column: (already + value).hex()}
-    if item.kind == "payout" or str(row["session"]) >= day:
+    if item.kind != "split" or str(row["session"]) >= day:
         return row
     # Stored prices and dividends before a split are already divided by it;
     # volumes are not.
@@ -112,10 +156,9 @@ def correct(
 ) -> BoundedHistoricalEvidence:
     """Return ``evidence`` as if it had been stored with ``corrections``."""
     rows, actions = evidence.rows, evidence.actions
-    # Splits first: a payout is stored divided by every split after it.
-    for item in sorted(corrections, key=lambda x: (x.kind != "split", x.session)):
+    for item in sorted(corrections, key=lambda x: (_ORDER.index(x.kind), x.session)):
         day, value = item.session.isoformat(), float(item.amount)
-        if item.kind == "payout":
+        if item.kind != "split":
             value /= math.prod(
                 _number(a["value"])
                 for a in actions

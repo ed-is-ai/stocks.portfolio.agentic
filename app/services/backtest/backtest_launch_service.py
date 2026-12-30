@@ -75,6 +75,7 @@ from app.services.backtest.point_in_time_membership import (
     POINT_IN_TIME_POLICY_VERSION,
 )
 from app.services.backtest.price_corrections import resolve as resolve_correction
+from app.services.backtest.price_corrections import resolve_dividends
 from app.services.backtest.reconstruction_roster import CapturedRosterV1
 from app.services.backtest.run_input_manifest import (
     LeftOutDatesV1,
@@ -320,7 +321,7 @@ def pinned_price_corrections(
     start_month: str,
     end_month: str,
 ) -> tuple[PriceCorrectionV1, ...]:
-    """Pin the splits and payouts the user added to the app's prices (gh-151).
+    """Pin the user's splits, payouts and dividend corrections (gh-151).
 
     Entries for another source, or for prices since replaced, do not apply.
     Splits before the run still count: they change the history it looks back on.
@@ -331,7 +332,8 @@ def pinned_price_corrections(
     after = _month_after(end_month)
     pinned = {(item.security_id, item.price_revision) for item in securities}
     found: list[PriceCorrectionV1] = []
-    for fix in open_repository().fixes():
+    repo = open_repository()
+    for fix in repo.fixes():
         if (
             fix.source != "App"
             or (fix.security_id, fix.data_revision) not in pinned
@@ -342,6 +344,25 @@ def pinned_price_corrections(
         access = prices.open_read(fix.data_revision)
         try:
             found.append(resolve_correction(access, fix))
+        finally:
+            access.close()
+    for o in repo.overrides():
+        start = max(o.start_date, first)
+        end = min(o.end_date, after - timedelta(days=1))
+        if (
+            not o.enabled
+            or o.kind != "dividends"
+            or o.amount is None
+            or (o.security_id, o.data_revision) not in pinned
+            or start > end
+        ):
+            continue
+        access = prices.open_read(o.data_revision)
+        access.corrections = tuple(
+            x for x in found if x.kind == "split" and x.security_id == o.security_id
+        )
+        try:
+            found += resolve_dividends(access, start, end, o.amount)
         finally:
             access.close()
     return tuple(found)

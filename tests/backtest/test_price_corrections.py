@@ -37,7 +37,7 @@ from app.services.backtest.historical_price_evidence import (
     YFinanceHistoricalEvidenceAdapter,
 )
 from app.services.backtest.market_planes import HistoricalMarketPlanes
-from app.services.backtest.price_corrections import resolve
+from app.services.backtest.price_corrections import resolve, resolve_dividends
 from app.services.backtest.run_input_manifest import (
     PriceCorrectionV1,
     SourcePricesV1,
@@ -219,6 +219,39 @@ def test_a_corrected_run_equals_one_with_the_right_prices(
         assert credit.per_share_amount == 10 + paid_already
     assert corrected.price_corrections == (item,)
     assert prices.get(bad) == stored
+
+
+@pytest.mark.parametrize("factor", [0.755, 2.0, 0.0])
+@pytest.mark.parametrize("missed_split", [False, True])
+def test_corrected_dividends_equal_the_right_ones(
+    factor: float,
+    missed_split: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker_tests._patch_strategy_resolution(monkeypatch)
+    prices = worker_tests._price_repo(tmp_path)
+    # A later 4-for-1 split: a $2 dividend is stored as $0.50.
+    paid = {"dividend": 0.5, "late": 4.0}
+    bad = _commit(prices, 60.0, **paid)
+    good = _commit(prices, 60.0, **paid | {"dividend": 0.5 * factor})
+    extra: tuple[PriceCorrectionV1, ...] = ()
+    if missed_split:
+        bad = _commit(prices, 120.0, **paid)
+        extra = (resolve(prices.open_read(bad), _fix(bad)),)
+        good = _commit(prices, 60.0, split=2.0, **paid | {"dividend": 0.5 * factor})
+    access = prices.open_read(bad)
+    access.corrections = extra
+    items = resolve_dividends(access, SESSIONS[0], SESSIONS[-1], factor)
+    assert [(x.session, float(x.amount)) for x in items] == [(DAY, 2 * factor)]
+    assert resolve_dividends(access, LATE, SESSIONS[-1], factor) == ()
+
+    run = _run(tmp_path / "bad", prices, bad, (*extra, *items))
+    expected = _run(tmp_path / "good", prices, good)
+    assert [p.total_equity_base for p in run.equity_curve] == pytest.approx(
+        [p.total_equity_base for p in expected.equity_curve], abs=Decimal("1e-6")
+    )
+    assert [e.kind for e in run.events] == [e.kind for e in expected.events]
 
 
 def test_an_entry_that_cannot_apply_is_refused(tmp_path: Path) -> None:
@@ -471,6 +504,11 @@ def screen(
     repo.finish_run([finding], 1, 1)
     ever = ((pd.Timestamp("2026-06-01"), pd.Timestamp("2099-01-01")),)
     member = checks.Member(STOCK, "X", revision, ever)
+    twin = checks.Member("other", "X", revision, ((ever[0][0], ever[0][0]),))
+    snapshot = tmp_path / "snapshot.db"
+    sqlite3.connect(snapshot).close()
+    monkeypatch.setattr(checks, "BACKTEST_DB", snapshot)
+    monkeypatch.setattr(checks, "snapshot_members", lambda _: [twin, member])
     monkeypatch.setattr(checks, "_member", lambda _: member)
     monkeypatch.setattr(checks, "_price_store", lambda: prices)
     monkeypatch.setattr(checks, "EODHD_PRICE_DIRS", (folder,))
@@ -531,6 +569,54 @@ def test_choosing_a_source_on_a_flag_reaches_the_next_run(
     off = {"override_id": str(choice.id), "enabled": "false", "note": "x"}
     client.post("/data-quality/prices/override", data=off)
     assert launch.pinned_source_prices(prices, securities, "2026-06") == ()
+
+
+def test_any_stock_can_have_an_override(
+    screen: tuple[TestClient, PriceChecksRepository, HistoricalPriceRepository, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, repo, prices, _ = screen
+    revision = _commit(prices, 120.0, dividend=1.0)
+    member = checks._member(STOCK)
+    member = checks.Member(STOCK, "X", revision, member.spans)
+    monkeypatch.setattr(checks, "_member", lambda _: member)
+    monkeypatch.setattr(checks, "snapshot_members", lambda _: [member])
+    url = "/data-quality/prices/add"
+    form = {"ticker": " x", "change": "dividends", "note": "wrong", "amount": "0.5"}
+    form |= {"start": str(SESSIONS[0]), "end": str(DAY)}
+    for bad, message in (
+        ({"ticker": "Y"}, "no single Y is in"),
+        ({"amount": "1"}, "say what to multiply"),
+        ({"amount": ""}, "say what to multiply"),
+        ({"end": str(SESSIONS[7])}, "no X dividends on those dates"),
+        ({"end": "2020-01-01"}, "first day is after the last"),
+        ({"change": "split", "amount": ""}, "needs an amount"),
+        ({"note": ""}, "say why"),
+    ):
+        assert message in client.post(url, data=form | bad).text
+    assert repo.overrides() == []
+
+    assert "Dividends × 0.5" in client.post(url, data=form).text
+    securities = worker_tests._manifest(
+        revision=revision, start_month="2026-06", end_month="2026-06", parameters={}
+    ).securities
+
+    def pinned() -> list[tuple[str, date, float]]:
+        found = launch.pinned_price_corrections(
+            prices, securities, "2026-06", "2026-06"
+        )
+        return [(x.kind, x.session, float(x.amount)) for x in found]
+
+    assert pinned() == [("dividend", DAY, 0.5)]
+    (item,) = repo.overrides()
+    off = {"override_id": str(item.id), "enabled": "false", "note": "x"}
+    client.post("/data-quality/prices/override", data=off)
+    assert pinned() == []
+    split = form | {"change": "split", "amount": "2", "start": str(DAY), "end": ""}
+    assert "App: 2-for-1 split" in client.post(url, data=split).text
+    leave = form | {"change": "leave_out", "amount": ""}
+    assert "Leave prices out" in client.post(url, data=leave).text
+    assert [k for k, *_ in pinned()] == ["split"]
 
 
 def test_choosing_the_app_marks_the_flag_fine(
