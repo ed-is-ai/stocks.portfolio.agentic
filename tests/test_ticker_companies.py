@@ -166,3 +166,11 @@ def test_company_list_loads_and_refuses_overlaps(tmp_path: Path) -> None:
     clash.write_text("\n".join((header, first, first)))
     with pytest.raises(ValueError, match="overlaps"):
         load_companies(clash)
+
+
+def test_temple_inland_does_not_use_another_securitys_prices() -> None:
+    """EODHD's TIN_old is another security from 22 March 2007."""
+    found = [c for c in load_companies() if c.ticker == "TIN"]
+    assert [(c.price_source, c.price_ticker) for c in found] == [
+        ("SP500_DATA", "TIN-201202")
+    ]
