@@ -125,7 +125,7 @@ A backtest pins what each one paid.
 The checks compare tickers, not company names, so a wrong company whose prices
 start in time, trade normally and match the second source is not flagged.
 
-## Companies that shared a ticker
+## Companies Yahoo no longer has, or that shared a ticker
 
 A ticker can pass from one company to another, and Yahoo keeps only the company
 that uses it now. `config/ticker_companies.csv` lists each earlier company, the
@@ -133,17 +133,72 @@ dates its shares used the ticker and where its own prices are. The stock list
 then holds it as a separate stock, named `TICKER@` plus its last day
 (`DELL@20131029`), so its prices never mix with the later company's.
 
-Copy the histories into the local price archive first, and again after any new
-WIKI import, giving the folders of downloaded EODHD files (the last one wins):
+The same list holds index members since 2000 that Yahoo dropped after a takeover or
+bankruptcy. One that kept trading after it left the index keeps its later prices, so
+a position in it is sold by the strategy, or at the last price when they stop.
+
+A company that only changed ticker is in `config/renamed_tickers.csv` instead. Its
+old index dates join the stock under its present ticker (`FB` becomes `META`).
+
+EODHD sometimes lists a split its prices already include. Copying leaves those out
+when the adjusted price shows it, and `SPLIT_FIXES` holds the faults it cannot
+show.
+
+### How sources are matched and joined
+
+Every company in the list goes through the same steps:
+
+1. **Collect** every history that any source has under its ticker or a known old code.
+2. **Match** each one with the listed source by comparing daily moves. Under 2% of days
+   apart is the same shares; 20% or more is another company, or bad data. Between those
+   is unsure. Prices are not compared, because a source may quote the same shares at
+   another scale.
+3. **Join.** Closes and splits come from the listed source. If that is the S&P 500
+   file, which often has closes only, highs, lows and volume come from another history
+   over stretches of 60 days or more at a steady scale. A history without any dividends
+   gets a matched one's.
+4. **Record** where each day's price, volume and dividends came from.
+5. **Flag** what is in doubt under **Data Quality > Past prices**, as "Match in doubt".
+
+A match that agrees overall is still flagged for any day since 2000 that is more than
+10 points apart and that no other matched source confirms: usually a missed split.
+
+To answer a flag, mark it fine or choose a source for some dates. Both need a reason.
+Only a source that matches and has a price on every chosen day can be chosen. It is
+put at the scale of the prices next to the dates. If it does not line up on both
+sides it would add a move that never happened, so it is not used: the choice is kept
+and flagged until its dates change. Splits the two sources list on different days
+count too. Where it has only closes, those days get one price for the open, high, low
+and close, and keep the volume there was. A choice that stops fitting after a new download is not used, and
+is flagged.
+A choice is an ordinary override: it joins that company's prices again at once, can be
+turned off, and stays in the history and in the export. If the joined prices change
+later, a match marked fine is asked about again. "Where prices came from" on the same
+screen looks up any stock and day.
+
+**A day without volume counts as priced, but a strategy that needs a volume rise never
+buys then.** "Estimated" volume is the usual volume of the stretch that follows, given
+to the 50 days before it so that its first ordinary days do not look busy.
+
+Run this first, and again after any new WIKI import, download or change to the list:
 
 ```bash
-uv run python -m app.services.index_membership.ticker_companies <folder> ...
+uv run python -m app.services.index_membership.unify_prices
 ```
 
-Without them the stock list is refused. These stocks are stored under the `wiki`
-provider, whichever source `price_source` names. Most of the EODHD files for
-companies that no longer trade list no dividends, so their returns are slightly
-understated.
+Without it the stock list is refused. The joined stocks are stored under the `wiki`
+provider, whichever source `price_source` names.
+
+The S&P 500 file is `prices.parquet` from the `sp500-data` releases on GitHub. Copy it
+in with:
+
+```bash
+uv run --with duckdb python -m scripts.prepare_sp500_data prices.parquet
+```
+
+Most of its closes for companies that are gone come from a copy of CRSP, a licensed
+database. Keep the file and any prices from it on this computer; never commit or share
+them.
 
 ## Consistent offline backup
 

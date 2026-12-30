@@ -31,6 +31,8 @@ from app.services.index_membership.sp500_import import INDEX_ID
 from app.services.index_membership.ticker_companies import (
     TickerCompany,
     load_companies,
+    load_renames,
+    rename_intervals,
     split_interval,
 )
 from app.services.index_membership.wiki_link import (
@@ -61,11 +63,13 @@ def point_in_time_rows(
     overrides: Sequence[Override],
     yf_spans: Spans | None = None,
     companies: Sequence[TickerCompany] = (),
+    renames: Mapping[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
     """Return one roster row per ticker and the exits kept for continuity.
 
-    A listed company that shared its ticker with another gets a row of its own
-    (gh-151); only the rest of the ticker's intervals follow the rules below.
+    A renamed company is one row under its new ticker. A company listed with its
+    own prices gets a row of its own (gh-151); only the rest of the ticker's
+    intervals follow the rules below.
 
     ``events`` is keyed by ``security_key``. Every interval up to the last one
     ended by an exit that a later same-ticker interval follows is dropped (the
@@ -75,6 +79,7 @@ def point_in_time_rows(
     ``(ticker, exit_date)`` is reported.
     """
     yf = yf_spans or {}
+    intervals = rename_intervals(intervals, renames or {})
     trades_after = spans_trade_after((wiki_spans, yf))
     rows, continuity = [], []
     for company in companies:
@@ -154,7 +159,7 @@ def _company_row(
     if name not in wiki_spans:
         raise ValueError(
             f"no archived prices for {company.company} ({name}); "
-            "copy them with app.services.index_membership.ticker_companies"
+            "join them with app.services.index_membership.unify_prices"
         )
     spells = sorted(spells, key=lambda s: s.start_date)
     last = spells[-1]
@@ -162,7 +167,38 @@ def _company_row(
     if event is not None and event.exit_date != last.end_date:
         events = {}  # it ended another company's use of the ticker
     row = _row(name, spells, events, wiki_spans, (), {}, archived=True)
+    exit_ = row["terminal_exit"]
+    if last.end_date is not None and (exit_ is None or exit_["terminal_price"] is None):
+        # It may trade on after leaving the index, so a holder is only cashed
+        # out when its own prices stop.
+        last_price = wiki_spans[name][1]
+        after = date.fromisoformat(last_price) + timedelta(days=1)
+        row["terminal_exit"] = _prices_end_exit(
+            name,
+            last_price,
+            max(after.isoformat(), last.end_date),
+            "delisting" if exit_ is None else exit_["event_type"],
+        )
     return row | {"symbol": company.ticker, "company": company.company}
+
+
+def _prices_end_exit(
+    ticker: str, last_price: str, exit_date: str, event_type: str = "delisting"
+) -> dict[str, Any]:
+    """Return an exit at the last close of prices that stop."""
+    return {
+        "exit_date": exit_date,
+        "event_type": event_type,
+        "terminal_price": None,
+        "event_digest": manifest_digest(
+            {
+                "basis": "prices_end",
+                "ticker": ticker,
+                "last_price_date": last_price,
+                "interval_end": exit_date,
+            }
+        ),
+    }
 
 
 def _row(
@@ -204,19 +240,7 @@ def _row(
     elif end is not None:
         span = (wiki_spans if provider == "wiki" else yf_spans).get(symbol)
         if span is not None and _ends_near(span, end, late_ok=False):
-            exit_ = {
-                "exit_date": end.isoformat(),
-                "event_type": "delisting",
-                "terminal_price": None,
-                "event_digest": manifest_digest(
-                    {
-                        "basis": "prices_end",
-                        "ticker": ticker,
-                        "last_price_date": span[1],
-                        "interval_end": end.isoformat(),
-                    }
-                ),
-            }
+            exit_ = _prices_end_exit(ticker, span[1], end.isoformat())
     return {
         "symbol": ticker,
         "provider": provider,
@@ -237,6 +261,7 @@ class PointInTimeRosterSourceAdapter:
         *,
         price_db: Path | None = None,
         companies_path: Path | None = None,
+        renames_path: Path | None = None,
         since: date = DEFAULT_SINCE,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -245,6 +270,7 @@ class PointInTimeRosterSourceAdapter:
         self._overrides_path = overrides_path
         self._price_db = price_db
         self._companies_path = companies_path
+        self._renames_path = renames_path
         self._since = since
         self._clock = clock
 
@@ -285,6 +311,7 @@ class PointInTimeRosterSourceAdapter:
             ()
             if self._companies_path is None
             else load_companies(self._companies_path),
+            None if self._renames_path is None else load_renames(self._renames_path),
         )
         return RosterSourcePayloadV1.build(
             source=RosterSource.SP500_POINT_IN_TIME,

@@ -29,6 +29,13 @@ from app.services.price_checks import (
     open_repository,
     start_checks,
     switch_override,
+    used_prices,
+)
+from app.services.index_membership.unify_prices import (
+    SOURCE_NAMES,
+    NotJoinedError,
+    day_sources,
+    is_match,
 )
 
 router = APIRouter()
@@ -45,6 +52,7 @@ KIND_LABELS: dict[Kind, str] = {
     "gap": "Missing days",
     "duplicate": "Same as another",
     "reused": "Ticker has a new owner",
+    "matching": "Match in doubt",
 }
 STATUS_LABELS: dict[Status, str] = {
     "open": "To review",
@@ -101,6 +109,7 @@ def _render(
             "overrides": overrides,
             "history": history,
             "sources": get_args(Source),
+            "source_labels": SOURCE_NAMES,
             "error": error,
         },
     )
@@ -122,6 +131,32 @@ def partial_price_checks(
 ) -> HTMLResponse:
     """Render the findings of the last check."""
     return _render(request, repo, status, kind, page)
+
+
+@router.get("/partials/data-quality/prices/sources", response_class=HTMLResponse)
+def partial_price_sources(
+    request: Request,
+    repo: RepoDep,
+    ticker: Annotated[str, Query(max_length=20)],
+    day: str = "",
+) -> HTMLResponse:
+    """Show which source each day of a stock's prices came from."""
+    ticker = ticker.strip().upper()
+    try:
+        picked = date.fromisoformat(day) if day else None
+    except ValueError as problem:
+        raise HTTPException(status_code=422, detail="Not a date.") from problem
+    return templates.TemplateResponse(
+        request,
+        "_price_sources.html",
+        context={
+            "ticker": ticker,
+            "day": picked,
+            "listed": day_sources(ticker, picked),
+            "used": used_prices(repo, ticker),
+            "source_labels": SOURCE_NAMES,
+        },
+    )
 
 
 @router.post(
@@ -164,6 +199,10 @@ def decide_price_finding(
         try:
             if first > last:
                 raise ValueError("the first day is after the last")
+            if verdict == "exclude" and is_match(security_id):
+                raise ValueError("choose a source for those dates instead")
+            if verdict == "ok" and is_match(security_id) and not note.strip():
+                raise ValueError("say why, so the history makes sense later")
             repo.decide(finding, verdict, first, last, note.strip())
         except ValueError as problem:
             error = f"{finding.ticker} was not saved: {problem}."
@@ -325,6 +364,11 @@ def _attempt(
         change()
     except ValueError as problem:
         return f"{subject} was not changed: {problem}."
+    except NotJoinedError as problem:
+        return (
+            f"The change to {subject} was saved, but its prices were not joined again"
+            f" ({problem}). Run app.services.index_membership.unify_prices."
+        )
     return None
 
 

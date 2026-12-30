@@ -33,6 +33,8 @@ EODHD_PRICE_DIRS = (
     ROOT_DIR / "data" / "eodhd" / "gh149",
     ROOT_DIR / "data" / "eodhd" / "early",
 )
+# S&P 500 closes copied by scripts/prepare_sp500_data.py; never share its prices.
+SP500_DATA_DB = ROOT_DIR / "data" / "sp500_data" / "prices.db"
 BAU_RUN_ENVELOPES_DIR = ROOT_DIR / "data" / "bau_run_envelopes"
 
 # --- Pipeline artifacts ----------------------------------------------------

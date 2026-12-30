@@ -60,6 +60,7 @@ from app.services.backtest.strategy_job_service import StrategyJobService
 from app.services.backtest.strategy_readiness_service import StrategyReadinessService
 from app.services.backtest.trading_calendar import TradingCalendar
 from app.services.backtest.worker import build_stage_walk_engine
+from app.services.index_membership.ticker_companies import TickerCompany
 import json
 
 NOW = datetime(2026, 8, 21, 9, 30, tzinfo=timezone.utc)
@@ -1071,6 +1072,10 @@ def _point_in_time_production(
         ("HISTORICAL_PRICE_CACHE", price_db),
     ):
         monkeypatch.setattr(config, name, value)
+    # The real list needs histories that these small databases do not hold.
+    companies = root / "config" / "ticker_companies.csv"
+    companies.write_text(",".join(TickerCompany.model_fields))
+    monkeypatch.setattr(module, "COMPANIES_PATH", companies)
     datahub = _payload(RosterSource.DATAHUB_SP500, [{"symbol": "AAPL", "name": "A"}])
     tradingview = {
         "US": _payload(

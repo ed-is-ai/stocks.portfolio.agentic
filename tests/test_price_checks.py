@@ -7,6 +7,8 @@ from collections.abc import Iterator
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import numpy as np
 import pandas as pd
@@ -18,6 +20,7 @@ import app.repositories.price_checks_repo as store
 import app.services.price_checks as checks
 from app.api.app import app
 from app.cli.price_overrides import export, restore
+from app.repositories.historical_price_repo import StoredHistoricalEvidence
 from app.repositories.price_checks_repo import (
     STALE_AFTER,
     PriceChecksRepository,
@@ -25,6 +28,7 @@ from app.repositories.price_checks_repo import (
     PriceFix,
     Source,
 )
+from app.services.index_membership.ticker_companies import TickerCompany
 from app.services.price_checks import Exit, Stock
 
 DAYS = pd.bdate_range("2010-01-01", periods=600)
@@ -195,6 +199,31 @@ def test_second_sources_read_splits_and_dividends(tmp_path: Path) -> None:
     eodhd = checks.eodhd_prices("BRK.B", (tmp_path,))
     assert eodhd is not None and eodhd.to_numpy().tolist() == [[10.0, 20.0]]
     assert checks.eodhd_prices("NONE", (tmp_path,)) is None
+
+
+def test_joined_prices_are_not_compared_with_their_own_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    company = TickerCompany(
+        ticker="AAA",
+        company="Old A",
+        start_date=date(1996, 1, 1),
+        end_date=date(2012, 1, 31),
+        price_source="EODHD",
+        price_ticker="AAA_old",
+    )
+    monkeypatch.setattr(checks, "load_companies", lambda: [company])
+    prices = _stock().prices["index"]
+    monkeypatch.setattr(checks, "eodhd_prices", lambda _: _source(prices))
+    monkeypatch.setattr(checks, "wiki_prices", lambda *_: _source(prices))
+    monkeypatch.setattr(checks, "_paid", lambda *_: {})
+    for name, source in (("AAA@20120131", "eodhd"), ("AAA", "wiki")):
+        evidence = SimpleNamespace(provider="wiki", requested_symbol=name)
+        assert checks._origin(cast(StoredHistoricalEvidence, evidence)) == source
+    conn = sqlite3.connect(":memory:")
+    for origin, others in (("eodhd", {"WIKI"}), ("wiki", {"EODHD"})):
+        stock = replace(_stock(), provider=origin)
+        assert set(checks._second_sources(conn, stock, [])) == others
 
 
 def _fix(**changes: object) -> PriceFix:

@@ -34,7 +34,7 @@
 
 {% if error %}<div tabindex="-1" autofocus class="alert alert-warning border-0" role="alert">{{ error }}</div>{% endif %}
 
-{% if not running and run and run.checked_at %}
+{% if not running and (run and run.checked_at or status_counts.values()|sum) %}
 <div class="dq-filters" role="group" aria-label="Decision">
   {% for slug, label in status_labels.items() %}
   <button type="button" class="dq-filter" aria-pressed="{{ 'true' if slug == status else 'false' }}"
@@ -62,19 +62,20 @@
     <span class="dq-sec-disp">{{ f.start_date }}{% if f.end_date != f.start_date %} to {{ f.end_date }}{% endif %}</span></p>
   {% if f.evidence %}<ul>{% for line in f.evidence %}<li>{{ line }}</li>{% endfor %}</ul>{% endif %}
   {% if f.comparisons %}
+  {% set shown = [] %}{% for name in sources if name != "SP500_DATA" or name in f.comparisons[0].sources %}{% set _ = shown.append(name) %}{% endfor %}
   <div class="table-responsive">
   <table class="dq-table dq-compare">
     <thead><tr><th>Date</th><th>App <small>({{ f.comparisons[0].provider }})</small></th>
-      {% for name in sources if name != "App" %}<th>{{ name }}</th>{% endfor %}</tr></thead>
+      {% for name in shown if name != "App" %}<th>{{ source_labels[name] }}</th>{% endfor %}</tr></thead>
     {% for c in f.comparisons %}
     {% set ours = c.sources["App"] %}
     <tbody>
       <tr><th scope="row">{{ c.start }}</th>
-        {% for name in sources %}{% set p = c.sources.get(name) %}{{ money(p.before if p else none, ours.before) }}{% endfor %}</tr>
+        {% for name in shown %}{% set p = c.sources.get(name) %}{{ money(p.before if p else none, ours.before) }}{% endfor %}</tr>
       <tr><th scope="row">{{ c.end }}</th>
-        {% for name in sources %}{% set p = c.sources.get(name) %}{{ money(p.after if p else none, ours.after) }}{% endfor %}</tr>
+        {% for name in shown %}{% set p = c.sources.get(name) %}{{ money(p.after if p else none, ours.after) }}{% endfor %}</tr>
       <tr class="dq-change"><th scope="row">Return</th>
-        {% for name in sources %}{% set p = c.sources.get(name) %}{{ percent(p.change if p else none, ours.change) }}{% endfor %}</tr>
+        {% for name in shown %}{% set p = c.sources.get(name) %}{{ percent(p.change if p else none, ours.change) }}{% endfor %}</tr>
     </tbody>
     {% endfor %}
   </table>
@@ -86,7 +87,13 @@
           <input type="hidden" name="security_id" value="{{ f.security_id }}">
           <input type="hidden" name="finding_kind" value="{{ f.kind }}">
           <input type="hidden" name="data_revision" value="{{ f.data_revision }}">
-          {% if f.status == "open" %}
+          {% if f.status == "open" and f.kind == "matching" %}
+          <details>
+            <summary class="sm-btn sm-btn-secondary">Fine…</summary>
+            <label>Why is it right? <input type="text" name="note" maxlength="500" required class="form-control form-control-sm"></label>
+            <button type="submit" name="verdict" value="ok" class="sm-btn sm-btn-primary">Mark the match fine</button>
+          </details>
+          {% elif f.status == "open" %}
           <button type="submit" name="verdict" value="ok" class="sm-btn sm-btn-secondary" formnovalidate
                   aria-label="{{ f.ticker }} prices are fine">Fine</button>
           <details>
@@ -104,7 +111,7 @@
                   aria-label="Undo the decision on {{ f.ticker }}">Undo</button>{% endif %}
           {% endif %}
         </form>
-  {% if f.status == "open" and f.comparisons and f.comparisons[0].sources|length > 1 %}
+  {% if f.status == "open" and (f.kind == "matching" or f.comparisons and f.comparisons[0].sources|length > 1) %}
   <details class="dq-fix">
     <summary class="sm-btn sm-btn-secondary">Use one source…</summary>
     <form hx-post="/data-quality/prices/source?{{ here }}" hx-target="#price-checks" hx-swap="outerHTML"
@@ -115,16 +122,20 @@
       <label>Which source should backtests use?
         <select name="source" required class="form-select form-select-sm">
           <option value="">Choose…</option>
-          {% for name in sources if name in f.comparisons[0].sources %}<option value="{{ name }}">{{ name }}{% if name == "App" %}: keep its prices, mark fine{% endif %}</option>{% endfor %}
+          {% for name in sources if (name != "App" if f.kind == "matching" else name in f.comparisons[0].sources) %}<option value="{{ name }}">{{ source_labels[name] }}{% if name == "App" %}: keep its prices, mark fine{% endif %}</option>{% endfor %}
         </select></label>
-      <label>First day <input type="date" name="start" value="{{ f.comparisons|map(attribute='start')|min }}" required class="form-control form-control-sm"></label>
-      <label>Last day <input type="date" name="end" value="{{ f.comparisons|map(attribute='end')|max }}" required class="form-control form-control-sm"></label>
+      <label>First day <input type="date" name="start" value="{{ f.start_date if f.kind == 'matching' else f.comparisons|map(attribute='start')|min }}" required class="form-control form-control-sm"></label>
+      <label>Last day <input type="date" name="end" value="{{ f.end_date if f.kind == 'matching' else f.comparisons|map(attribute='end')|max }}" required class="form-control form-control-sm"></label>
       <label>Reason <input type="text" name="note" maxlength="500" required class="form-control form-control-sm"></label>
       <p class="dq-note">Its payouts and splits replace the app's on these dates, so check its return
-        in the table first. A drop with no payout can mean that source missed one.</p>
+        in the table first. A drop with no payout can mean that source missed one.
+        {% if f.kind == "matching" %}If it does not line up with the prices on both sides, your choice is saved and flagged but not used.{% endif %}</p>
       <button type="submit" class="sm-btn sm-btn-primary">Use it and check again</button>
     </form>
   </details>
+  {% endif %}
+  {% if f.kind == "matching" %}
+  <a class="sm-btn sm-btn-secondary" href="#price-sources" hx-get="{{ url }}/sources?ticker={{ f.ticker|urlencode }}" hx-target="#price-sources-found">See sources</a>
   {% endif %}
   {% if f.status == "open" and f.factor is not none %}
   <details class="dq-fix">
@@ -192,6 +203,14 @@
 
 {% endif %}
 
+<h3 id="price-sources">Where prices came from</h3>
+<form class="dq-controls" hx-get="{{ url }}/sources" hx-target="#price-sources-found">
+  <label>Stock <input type="text" name="ticker" maxlength="20" required autocapitalize="characters" class="form-control form-control-sm" placeholder="LU"></label>
+  <label>Day, if one matters <input type="date" name="day" class="form-control form-control-sm"></label>
+  <button type="submit" class="sm-btn sm-btn-secondary">Look up</button>
+</form>
+<div id="price-sources-found" role="status"></div>
+
 <h3 id="price-overrides">Overrides</h3>
 <details class="dq-fix">
   <summary class="sm-btn sm-btn-secondary">Add an override…</summary>
@@ -227,7 +246,7 @@
   {% for o in overrides %}
     {% set dates = o.kind in ("leave_out", "use_source", "dividends") %}
     <tr id="override-{{ o.id }}"><td class="dq-sec-id">{{ o.ticker }}</td>
-      <td>{% if o.kind == "use_source" %}Use {{ o.source }} prices{% elif o.kind == "dividends" %}Dividends × {{ "%g"|format(o.amount) }}{% elif dates %}Leave prices out{% else %}{{ o.source }}: {% if o.kind == "split" %}{{ "%g"|format(o.amount) }}-for-1 split{% else %}${{ "%g"|format(o.amount) }} payout{% endif %}{% endif %}
+      <td>{% if o.kind == "use_source" %}Use {{ source_labels[o.source] }} prices{% elif o.kind == "dividends" %}Dividends × {{ "%g"|format(o.amount) }}{% elif dates %}Leave prices out{% else %}{{ o.source }}: {% if o.kind == "split" %}{{ "%g"|format(o.amount) }}-for-1 split{% else %}${{ "%g"|format(o.amount) }} payout{% endif %}{% endif %}
         {% if o.outdated %}<div class="dq-sec-disp">This stock's prices were replaced since.
           {% if o.kind == "dividends" %}Not used: edit it to confirm it still applies.{% elif dates %}{{ "That source is still used" if o.kind == "use_source" else "The dates are still left out" }}: edit it to confirm or change them.{% else %}Not used: add it again if it is still needed.{% endif %}</div>{% endif %}</td>
       <td class="text-nowrap">{{ o.start_date }}</td>

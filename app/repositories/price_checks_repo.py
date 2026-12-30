@@ -26,10 +26,11 @@ Kind = Literal[
     "gap",
     "duplicate",
     "reused",
+    "matching",
 ]
 Verdict = Literal["ok", "exclude"]
 Status = Literal["open", "ok", "exclude"]
-Source = Literal["App", "EODHD", "WIKI"]
+Source = Literal["App", "EODHD", "WIKI", "SP500_DATA"]
 FixKind = Literal["split", "payout"]
 OverrideKind = Literal["leave_out", "use_source", "dividends", "split", "payout"]
 #: Kinds about a range of dates; a split or payout happens on one day.
@@ -39,8 +40,9 @@ RANGES: tuple[OverrideKind, ...] = ("leave_out", "use_source", "dividends")
 STALE_AFTER = timedelta(minutes=5)
 
 #: Schema version: 1 keeps overrides apart from decisions, with an audit; 2 lets
-#: an override choose the source to use; 3 lets one correct dividends.
-_VERSION = 3
+#: an override choose the source to use; 3 lets one correct dividends; 4 adds the
+#: S&P 500 file as a source.
+_VERSION = 4
 
 _OVERRIDES = """CREATE TABLE IF NOT EXISTS {name} (
     id            INTEGER PRIMARY KEY,
@@ -49,7 +51,8 @@ _OVERRIDES = """CREATE TABLE IF NOT EXISTS {name} (
     data_revision TEXT NOT NULL,
     kind          TEXT NOT NULL
         CHECK(kind IN ('leave_out', 'use_source', 'dividends', 'split', 'payout')),
-    source        TEXT NOT NULL CHECK(source IN ('App', 'EODHD', 'WIKI')),
+    source        TEXT NOT NULL
+        CHECK(source IN ('App', 'EODHD', 'WIKI', 'SP500_DATA')),
     start_date    TEXT NOT NULL,
     end_date      TEXT NOT NULL CHECK(end_date >= start_date),
     reason        TEXT NOT NULL,
@@ -596,7 +599,7 @@ class PriceChecksRepository:
         """
         now = _now()
         with session(self._connect) as conn:
-            conn.execute("DELETE FROM price_findings")
+            conn.execute("DELETE FROM price_findings WHERE kind <> 'matching'")
             _insert(conn, findings)
             conn.executemany(
                 "UPDATE price_overrides SET outdated = data_revision <> ?"
@@ -608,6 +611,27 @@ class PriceChecksRepository:
                 " checked_at = ?, checked = ?, compared = ?, error = ?",
                 (now, now, now, checked, compared, error),
             )
+
+    def mark_unlisted(self, listed: list[str]) -> None:
+        """Mark choices about companies that are not in the list any more."""
+        with session(self._connect) as conn:
+            conn.execute(
+                "UPDATE price_overrides SET outdated = security_id NOT IN"
+                " (SELECT value FROM json_each(?)) WHERE security_id LIKE 'company:%'",
+                (json.dumps(listed),),
+            )
+
+    def replace_matching(
+        self, findings: list[PriceFinding], security_id: str | None = None
+    ) -> None:
+        """Replace the flags about matching sources, for one company or for all."""
+        with session(self._connect) as conn:
+            conn.execute(
+                "DELETE FROM price_findings WHERE kind = 'matching'"
+                " AND security_id = COALESCE(?, security_id)",
+                (security_id,),
+            )
+            _insert(conn, findings)
 
     def replace_stock(self, security_id: str, findings: list[PriceFinding]) -> None:
         """Replace one stock's findings after it was checked again."""
