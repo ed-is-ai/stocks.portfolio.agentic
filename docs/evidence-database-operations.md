@@ -58,7 +58,13 @@ opens the evidence databases read-only. Everything the user decides lives in
 - `price_audit` records every change with its time, reason and the override as
   it was afterwards. The database refuses to edit or delete these rows.
 
-The database is not in Git, so back the file up before bulk changes. The left-out
+The database is not in Git, but `uv run python -m app.cli.price_overrides export`
+writes the overrides, decisions and audit to `config/price_overrides.json`, which
+is. Run it and commit the file after a round of changes; the repository is public,
+so keep personal details out of the reasons. `restore` loads the file into a
+database that has none yet.
+
+The left-out
 dates that are on download as JSON rows of security id, ticker, first day, first
 day usable again and reason.
 

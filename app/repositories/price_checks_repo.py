@@ -115,6 +115,10 @@ END;
 """
 
 
+#: What the user decided, unlike the findings, which a check can work out again.
+_KEPT_TABLES = ("price_overrides", "price_decisions", "price_audit")
+
+
 class SourcePrices(BaseModel):
     """One source's as-traded closes on two days and the return between them."""
 
@@ -564,6 +568,38 @@ class PriceChecksRepository:
                 "DELETE FROM price_findings WHERE security_id = ?", (security_id,)
             )
             _insert(conn, findings)
+
+    def export(self) -> dict[str, list[dict[str, Any]]]:
+        """Return every override, decision and audit line, to keep elsewhere."""
+        found = {}
+        with session(self._connect) as conn:
+            conn.row_factory = sqlite3.Row
+            for table in _KEPT_TABLES:
+                rows = conn.execute(f"SELECT * FROM {table} ORDER BY rowid")
+                found[table] = [dict(row) for row in rows]
+        return found
+
+    def restore(self, saved: Mapping[str, list[dict[str, Any]]]) -> None:
+        """Load what ``export`` returned into a database without any overrides.
+
+        Raises ``ValueError`` when there is something to overwrite or the rows are
+        not an export; nothing is loaded then.
+        """
+        if set(saved) != set(_KEPT_TABLES):
+            raise ValueError("that is not an export of the overrides")
+        with session(self._connect) as conn:
+            for table in _KEPT_TABLES:
+                if conn.execute(f"SELECT 1 FROM {table}").fetchone():
+                    raise ValueError("this database already has overrides or decisions")
+                info = conn.execute(f"PRAGMA table_info({table})")
+                columns = [str(row[1]) for row in info]
+                if any(set(row) != set(columns) for row in saved[table]):
+                    raise ValueError(f"{table} has other columns in this version")
+                conn.executemany(
+                    f"INSERT INTO {table} ({', '.join(columns)})"
+                    f" VALUES ({', '.join('?' * len(columns))})",
+                    [[row[name] for name in columns] for row in saved[table]],
+                )
 
     def overrides(self) -> list[PriceOverride]:
         """Return every override, on or off."""
