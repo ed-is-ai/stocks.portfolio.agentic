@@ -8,15 +8,15 @@ The history is copied into the local price archive under :attr:`archive_ticker`.
 
 The list also holds companies Yahoo no longer has. ``config/renamed_tickers.csv``
 covers those that only changed ticker: their old index dates join the new one.
+
+``price_source`` is where its prices mainly come from; ``unify_prices`` matches the
+other sources with it and joins them.
 """
 
 import csv
 import gzip
 import json
-import sqlite3
-import sys
 from collections.abc import Iterable, Mapping
-from contextlib import closing
 from datetime import date, timedelta
 from fractions import Fraction
 from math import prod
@@ -25,7 +25,7 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from app.core.config import ROOT_DIR, WIKI_PRICES_DB
+from app.core.config import ROOT_DIR
 from app.repositories.index_membership_repo import MembershipInterval
 
 COMPANIES_PATH = ROOT_DIR / "config" / "ticker_companies.csv"
@@ -56,7 +56,7 @@ class TickerCompany(BaseModel):
     company: str
     start_date: date
     end_date: date
-    price_source: Literal["EODHD", "WIKI"]
+    price_source: Literal["EODHD", "WIKI", "SP500_DATA"]
     price_ticker: str
 
     @model_validator(mode="after")
@@ -193,45 +193,15 @@ def eodhd_rows(company: TickerCompany, folders: Iterable[Path]) -> list[ArchiveR
     for r in reversed(prices):
         day, ratio = r["date"], splits.get(r["date"], 1.0)
         if day <= company.end_date.isoformat():
-            values = (r["open"], r["high"], r["low"], r["close"], r["volume"] / later)
+            values = (
+                r["open"],
+                r["high"],
+                r["low"],
+                r["close"],
+                (r["volume"] or 0) / later,
+            )
             rows.append(
                 (company.archive_ticker, day, *values, paid.get(day, 0.0), ratio)
             )
         later *= ratio
     return rows[::-1]
-
-
-def copy_histories(
-    archive: Path, companies: Iterable[TickerCompany], folders: Iterable[Path]
-) -> dict[str, int]:
-    """Copy each company's own prices into the archive; return rows per name."""
-    counts: dict[str, int] = {}
-    folders = tuple(folders)
-    with closing(sqlite3.connect(archive)) as conn, conn:
-        for company in companies:
-            name = company.archive_ticker
-            if company.price_source == "EODHD":
-                rows = eodhd_rows(company, folders)
-            else:
-                rows = conn.execute(
-                    "SELECT ?, date, open, high, low, close, volume, ex_dividend,"
-                    " split_ratio FROM wiki_prices WHERE ticker = ? AND date <= ?",
-                    (name, company.price_ticker, company.end_date.isoformat()),
-                ).fetchall()
-            if not rows:
-                raise ValueError(f"no prices for {company.company}")
-            conn.execute("DELETE FROM wiki_prices WHERE ticker = ?", (name,))
-            conn.executemany(
-                "INSERT INTO wiki_prices VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO wiki_tickers SELECT ticker, MIN(date),"
-                " MAX(date), COUNT(*) FROM wiki_prices WHERE ticker = ?",
-                (name,),
-            )
-            counts[name] = len(rows)
-    return counts
-
-
-if __name__ == "__main__":
-    print(copy_histories(WIKI_PRICES_DB, load_companies(), map(Path, sys.argv[1:])))

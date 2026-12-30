@@ -159,7 +159,7 @@ def _company_row(
     if name not in wiki_spans:
         raise ValueError(
             f"no archived prices for {company.company} ({name}); "
-            "copy them with app.services.index_membership.ticker_companies"
+            "join them with app.services.index_membership.unify_prices"
         )
     spells = sorted(spells, key=lambda s: s.start_date)
     last = spells[-1]
@@ -167,7 +167,38 @@ def _company_row(
     if event is not None and event.exit_date != last.end_date:
         events = {}  # it ended another company's use of the ticker
     row = _row(name, spells, events, wiki_spans, (), {}, archived=True)
+    exit_ = row["terminal_exit"]
+    if last.end_date is not None and (exit_ is None or exit_["terminal_price"] is None):
+        # It may trade on after leaving the index, so a holder is only cashed
+        # out when its own prices stop.
+        last_price = wiki_spans[name][1]
+        after = date.fromisoformat(last_price) + timedelta(days=1)
+        row["terminal_exit"] = _prices_end_exit(
+            name,
+            last_price,
+            max(after.isoformat(), last.end_date),
+            "delisting" if exit_ is None else exit_["event_type"],
+        )
     return row | {"symbol": company.ticker, "company": company.company}
+
+
+def _prices_end_exit(
+    ticker: str, last_price: str, exit_date: str, event_type: str = "delisting"
+) -> dict[str, Any]:
+    """Return an exit at the last close of prices that stop."""
+    return {
+        "exit_date": exit_date,
+        "event_type": event_type,
+        "terminal_price": None,
+        "event_digest": manifest_digest(
+            {
+                "basis": "prices_end",
+                "ticker": ticker,
+                "last_price_date": last_price,
+                "interval_end": exit_date,
+            }
+        ),
+    }
 
 
 def _row(
@@ -209,19 +240,7 @@ def _row(
     elif end is not None:
         span = (wiki_spans if provider == "wiki" else yf_spans).get(symbol)
         if span is not None and _ends_near(span, end, late_ok=False):
-            exit_ = {
-                "exit_date": end.isoformat(),
-                "event_type": "delisting",
-                "terminal_price": None,
-                "event_digest": manifest_digest(
-                    {
-                        "basis": "prices_end",
-                        "ticker": ticker,
-                        "last_price_date": span[1],
-                        "interval_end": end.isoformat(),
-                    }
-                ),
-            }
+            exit_ = _prices_end_exit(ticker, span[1], end.isoformat())
     return {
         "symbol": ticker,
         "provider": provider,

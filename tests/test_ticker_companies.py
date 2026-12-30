@@ -7,14 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from app.repositories import db
-from app.repositories.wiki_price_repo import WikiPriceRepository
 from app.services.backtest.point_in_time_roster import point_in_time_rows
 from app.services.index_membership.ticker_companies import (
     COMPANIES_PATH,
     TickerCompany,
     _split_ratios,
-    copy_histories,
+    eodhd_rows,
     load_companies,
     load_renames,
     split_interval,
@@ -67,6 +65,24 @@ def test_listed_company_gets_its_own_row_and_its_own_exit() -> None:
         point_in_time_rows(spells, exits, {}, [], companies=[OLD_DELL])
 
 
+def test_company_that_trades_on_is_held_until_its_own_prices_stop() -> None:
+    spells = [interval("DELL", "1996-09-06", "2010-01-04")]
+    spans = {"DELL@20131028": ("1988-06-22", "2013-10-28")}
+
+    def exit_for(events: dict) -> dict:
+        rows, _ = point_in_time_rows(spells, events, spans, [], companies=[OLD_DELL])
+        return rows[0]["terminal_exit"]
+
+    left = exit_for({})
+    assert (left["exit_date"], left["event_type"]) == ("2013-10-29", "delisting")
+    key = "DELL@1996-09-06"
+    failed = event("DELL", "1996-09-06", "2010-01-04", "bankruptcy", None)
+    assert exit_for({key: failed})["exit_date"] == "2013-10-29"
+    assert exit_for({key: failed})["event_type"] == "bankruptcy"
+    bought = event("DELL", "1996-09-06", "2010-01-04", "acquisition", 13.65)
+    assert exit_for({key: bought})["exit_date"] == "2010-01-04"
+
+
 def test_copied_history_is_as_traded_and_stops_with_the_company(tmp_path: Path) -> None:
     def save(kind: str, rows: list[dict[str, object]]) -> None:
         body = gzip.compress(json.dumps(rows).encode())
@@ -83,17 +99,9 @@ def test_copied_history_is_as_traded_and_stops_with_the_company(tmp_path: Path) 
     save("eod", [price | {"date": day} for day in days])
     save("splits", [{"date": "2013-10-25", "split": "2.000000/1.000000"}])
     save("div", [{"date": "2013-10-28", "unadjustedValue": 0.5}])
-    archive = tmp_path / "wiki.db"
-    connect = db.make_connect(lambda: archive)
-    WikiPriceRepository(connect).ensure_schema()
-
-    for _ in range(2):  # a second copy replaces the first
-        assert copy_histories(archive, [OLD_DELL], [tmp_path]) == {"DELL@20131028": 3}
-    with db.session(connect) as conn:
-        rows = conn.execute(
-            "SELECT date, close, volume, ex_dividend, split_ratio FROM wiki_prices"
-        ).fetchall()
-    assert [tuple(r) for r in rows] == [
+    rows = eodhd_rows(OLD_DELL, [tmp_path])
+    assert {row[0] for row in rows} == {"DELL@20131028"}
+    assert [(r[1], *r[5:]) for r in rows] == [
         ("2013-10-24", 11.0, 100.0, 0.0, 1.0),
         ("2013-10-25", 11.0, 200.0, 0.0, 2.0),
         ("2013-10-28", 11.0, 200.0, 0.5, 1.0),

@@ -54,6 +54,7 @@ from app.repositories.price_checks_repo import (
 from app.services.backtest.price_corrections import resolve as resolve_correction
 from app.services.backtest.price_corrections import scale_dividends, use_source
 from app.services.backtest.run_input_manifest import SourcePricesV1, SourceRowV1
+from app.services.index_membership import unify_prices
 from app.services.index_membership.coverage import read_only
 
 #: Prices before this are not used by any backtest.
@@ -637,7 +638,8 @@ def source_prices(
     Splits and payouts the user added to that source are included. Raises
     ``ValueError`` when it has no usable price on one of those days.
     """
-    assert choice.source != "App"
+    if choice.source in ("App", "SP500_DATA"):
+        raise ValueError("choose EODHD or WIKI")
     end = min(choice.end_date, through)
     if choice.source.lower() == evidence.provider:
         raise ValueError(
@@ -909,6 +911,9 @@ def choose_source(
     Raises ``ValueError`` when it lacks those prices, another override clashes or
     no reason is given.
     """
+    if unify_prices.is_match(finding.security_id):
+        unify_prices.choose(repo, finding, source, dates, reason)
+        return
     member = _member(finding.security_id)
     if member.data_revision != finding.data_revision:
         raise ValueError(f"{finding.ticker} has new prices; check prices again first")
@@ -957,6 +962,41 @@ def _check_dividends(
         for action in _price_store().get(member.data_revision).actions
     ):
         raise ValueError(f"the app has no {member.ticker} dividends on those dates")
+
+
+@dataclass(frozen=True)
+class UsedPrices:
+    """The prices backtests hold for one stock now, and any chosen over them."""
+
+    provider: str
+    first: str
+    last: str
+    choices: tuple[PriceOverride, ...]
+
+
+def used_prices(repo: PriceChecksRepository, ticker: str) -> list[UsedPrices]:
+    """Return where backtests get each stock that used a ticker from today."""
+    try:
+        with closing(read_only(BACKTEST_DB)) as conn:
+            members = [m for m in snapshot_members(conn) if m.ticker == ticker]
+    except (sqlite3.Error, ValueError):  # No strategy history was prepared here.
+        return []
+    found = []
+    for member in members:
+        try:
+            evidence = _price_store().get(member.data_revision)
+        except (sqlite3.Error, LookupError, ValueError):
+            continue  # The stored prices are not on this computer.
+        days = sorted(str(row["session"]) for row in evidence.rows)
+        if not days:
+            continue
+        chosen = tuple(
+            o
+            for o in _chosen(repo)
+            if (o.security_id, o.kind) == (member.security_id, "use_source")
+        )
+        found.append(UsedPrices(evidence.provider, days[0], days[-1], chosen))
+    return found
 
 
 def _named(ticker: str, day: date) -> Member:
@@ -1058,6 +1098,12 @@ def switch_override(
     reason is given.
     """
     item = _get(repo, override_id)
+    if unify_prices.is_match(item.security_id):
+        if enabled:
+            unify_prices.check_choice(repo, item)
+        repo.switch(override_id, enabled, note)
+        unify_prices.unify_again(repo, item.security_id)
+        return
     if item.kind == "leave_out":
         repo.switch(override_id, enabled, note)
         return
@@ -1083,6 +1129,13 @@ def edit_override(
     Choosing the dates again also confirms them for the stock's current prices.
     """
     item, member = _get(repo, override_id), None
+    if unify_prices.is_match(item.security_id):
+        if dates is not None and item.enabled:
+            moved = {"start_date": dates[0], "end_date": dates[1]}
+            unify_prices.check_choice(repo, item.model_copy(update=moved))
+        repo.edit(override_id, reason, dates)
+        unify_prices.unify_again(repo, item.security_id)
+        return
     if dates is not None and item.kind in RANGES:
         member = _current(item.security_id)
     if dates is not None and member is not None and item.enabled:
