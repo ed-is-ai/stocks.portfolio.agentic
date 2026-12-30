@@ -17,6 +17,7 @@ import app.api.routes.price_checks as routes
 import app.repositories.price_checks_repo as store
 import app.services.price_checks as checks
 from app.api.app import app
+from app.cli.price_overrides import export, restore
 from app.repositories.price_checks_repo import (
     STALE_AFTER,
     PriceChecksRepository,
@@ -583,6 +584,31 @@ def test_the_second_version_keeps_its_overrides(
     repo.add_range(_finding("BBB"), "use_source", dates, "right", "EODHD")
     with sqlite3.connect(path) as conn, pytest.raises(sqlite3.IntegrityError):
         conn.execute("DELETE FROM price_overrides")
+
+
+def test_an_export_restores_everything_once(
+    tmp_path: Path, repo: PriceChecksRepository
+) -> None:
+    dates = date(2010, 1, 4), date(2011, 1, 4)
+    repo.decide(_finding(), "exclude", *dates, "reused, “for sure”")
+    repo.decide(_finding("BBB"), "ok", *dates, "fine")
+    repo.add_range(_finding("CCC"), "dividends", dates, "x", amount=0.755287)
+    repo.switch(repo.overrides()[0].id, False, "not sure")
+    path = tmp_path / "export.json"
+    assert export(repo, path) == 2
+    new = PriceChecksRepository(lambda: sqlite3.connect(tmp_path / "new.db"))
+    new.ensure_schema()
+    with pytest.raises(ValueError, match="not an export"):
+        new.restore({})
+    broken = repo.export()
+    broken["price_audit"][0]["extra"] = 1
+    with pytest.raises(ValueError, match="other columns"):
+        new.restore(broken)
+    assert new.overrides() == []
+    assert restore(new, path) == 2
+    assert new.export() == repo.export()
+    with pytest.raises(ValueError, match="already has"):
+        restore(new, path)
 
 
 def test_one_day_has_one_source(repo: PriceChecksRepository) -> None:
