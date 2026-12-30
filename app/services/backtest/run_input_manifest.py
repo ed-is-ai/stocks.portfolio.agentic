@@ -236,16 +236,23 @@ class LeftOutDatesV1(_RunInputModel):
 
 
 class PriceCorrectionV1(_RunInputModel):
-    """One pinned split or payout the user added to a security (gh-151)."""
+    """One pinned split, payout or corrected dividend of a security (gh-151)."""
 
     security_id: NonEmpty
     #: The first session priced after it.
     session: date
-    kind: Literal["split", "payout"]
-    #: New shares per old share, or native currency per share.
-    amount: Annotated[Decimal, Field(gt=0, allow_inf_nan=False)]
+    kind: Literal["split", "payout", "dividend"]
+    #: New shares per old share, or native currency per share. A payout adds to a
+    #: stored dividend; a dividend replaces it, and 0 removes it.
+    amount: Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
     #: The stored prices before the split are divided by it twice, not never.
     counted_twice: bool = False
+
+    @model_validator(mode="after")
+    def _only_dividends_can_be_nothing(self) -> "PriceCorrectionV1":
+        if self.amount == 0 and self.kind != "dividend":
+            raise ValueError("a split or payout needs an amount")
+        return self
 
 
 type SourceRowV1 = tuple[

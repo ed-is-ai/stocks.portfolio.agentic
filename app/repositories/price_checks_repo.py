@@ -16,19 +16,23 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.repositories.db import Connect, session
 
-Kind = Literal["identity", "disagree", "jump", "volume", "gap", "duplicate"]
+Kind = Literal[
+    "identity", "disagree", "jump", "dividends", "volume", "gap", "duplicate"
+]
 Verdict = Literal["ok", "exclude"]
 Status = Literal["open", "ok", "exclude"]
 Source = Literal["App", "EODHD", "WIKI"]
 FixKind = Literal["split", "payout"]
-OverrideKind = Literal["leave_out", "use_source", "split", "payout"]
+OverrideKind = Literal["leave_out", "use_source", "dividends", "split", "payout"]
+#: Kinds about a range of dates; a split or payout happens on one day.
+RANGES: tuple[OverrideKind, ...] = ("leave_out", "use_source", "dividends")
 
 #: A run that has not reported progress for this long has died.
 STALE_AFTER = timedelta(minutes=5)
 
 #: Schema version: 1 keeps overrides apart from decisions, with an audit; 2 lets
-#: an override choose the source to use.
-_VERSION = 2
+#: an override choose the source to use; 3 lets one correct dividends.
+_VERSION = 3
 
 _OVERRIDES = """CREATE TABLE IF NOT EXISTS {name} (
     id            INTEGER PRIMARY KEY,
@@ -36,13 +40,14 @@ _OVERRIDES = """CREATE TABLE IF NOT EXISTS {name} (
     ticker        TEXT NOT NULL,
     data_revision TEXT NOT NULL,
     kind          TEXT NOT NULL
-        CHECK(kind IN ('leave_out', 'use_source', 'split', 'payout')),
+        CHECK(kind IN ('leave_out', 'use_source', 'dividends', 'split', 'payout')),
     source        TEXT NOT NULL CHECK(source IN ('App', 'EODHD', 'WIKI')),
     start_date    TEXT NOT NULL,
     end_date      TEXT NOT NULL CHECK(end_date >= start_date),
     reason        TEXT NOT NULL,
     amount        REAL CHECK(
-        (kind IN ('leave_out', 'use_source')) = (amount IS NULL) AND amount > 0
+        (kind IN ('leave_out', 'use_source')) = (amount IS NULL)
+        AND (amount > 0 OR (kind = 'dividends' AND amount = 0))
     ),
     enabled       INTEGER NOT NULL CHECK(enabled IN (0, 1)),
     outdated      INTEGER NOT NULL DEFAULT 0 CHECK(outdated IN (0, 1))
@@ -75,6 +80,7 @@ CREATE TABLE IF NOT EXISTS price_findings (
     summary       TEXT NOT NULL,
     evidence_json TEXT NOT NULL,
     comparisons_json TEXT NOT NULL,
+    factor        REAL,
     PRIMARY KEY (security_id, kind)
 );
 CREATE TABLE IF NOT EXISTS price_decisions (
@@ -161,6 +167,7 @@ class PriceOverride(BaseModel):
     #: Both days are included; a split or payout has one day.
     start_date: date
     end_date: date
+    #: A split's or payout's size, or what to multiply dividends by.
     amount: float | None
     #: Why it was made. Blank only on some moved from the first version.
     reason: str
@@ -171,7 +178,7 @@ class PriceOverride(BaseModel):
     @property
     def fix(self) -> PriceFix | None:
         """The split or payout, or ``None`` for one about a range of dates."""
-        if self.kind in ("leave_out", "use_source") or self.amount is None:
+        if self.kind not in ("split", "payout") or self.amount is None:
             return None
         return PriceFix(
             security_id=self.security_id,
@@ -212,6 +219,8 @@ class PriceFinding(BaseModel):
     summary: str
     evidence: tuple[str, ...] = ()
     comparisons: tuple[PriceComparison, ...] = ()
+    #: What to multiply the app's dividends by to match the other sources.
+    factor: float | None = None
 
 
 class ReviewedFinding(PriceFinding):
@@ -257,7 +266,7 @@ def _now() -> str:
 
 def _insert(conn: sqlite3.Connection, findings: list[PriceFinding]) -> None:
     conn.executemany(
-        "INSERT INTO price_findings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO price_findings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             (
                 f.security_id,
@@ -269,6 +278,7 @@ def _insert(conn: sqlite3.Connection, findings: list[PriceFinding]) -> None:
                 f.summary,
                 json.dumps(f.evidence),
                 json.dumps([c.model_dump(mode="json") for c in f.comparisons]),
+                f.factor,
             )
             for f in findings
         ],
@@ -326,10 +336,10 @@ def _change(
 
 
 def _check_clash(conn: sqlite3.Connection, override_id: int) -> None:
-    """Refuse a chosen source that disagrees with another override that is on.
+    """Refuse an override that disagrees with another that is on.
 
-    One day has one source, and a split or payout added to the app's own prices
-    says nothing on days that use another source's.
+    One day has one source and one dividend correction, and a change to the app's
+    own prices says nothing on days that use another source's.
     """
     for one, two in (("mine", "other"), ("other", "mine")):
         found = conn.execute(
@@ -337,15 +347,17 @@ def _check_clash(conn: sqlite3.Connection, override_id: int) -> None:
             " FROM price_overrides AS mine JOIN price_overrides AS other"
             " ON other.security_id = mine.security_id AND other.id <> mine.id"
             " WHERE mine.id = ? AND mine.enabled AND other.enabled"
-            f" AND {one}.kind = 'use_source' AND ({two}.kind = 'use_source'"
-            f" OR ({two}.kind IN ('split', 'payout') AND {two}.source = 'App'))"
+            f" AND (({one}.kind = 'use_source' AND ({two}.kind = 'use_source'"
+            f" OR ({two}.kind <> 'leave_out' AND {two}.source = 'App')))"
+            " OR (mine.kind = 'dividends' AND other.kind = 'dividends'))"
             " AND mine.start_date <= other.end_date"
             " AND other.start_date <= mine.end_date",
             (override_id,),
         ).fetchone()
         if found is not None:
             kind, source, start, end = found
-            what = f"{source} is" if kind == "use_source" else f"an added {kind} is"
+            what = {"use_source": source, "dividends": "a dividend correction"}
+            what = f"{what.get(kind, f'an added {kind}')} is"
             when = start if start == end else f"{start} to {end}"
             raise ValueError(f"{what} already used on {when}; turn that off first")
 
@@ -361,8 +373,7 @@ def _save(
     values = values | {"reason": reason}
     same = ["security_id", "kind", "source", "start_date"]
     # Another range is another override; another amount changes the same one.
-    ranged = values["kind"] in ("leave_out", "use_source")
-    same += ["end_date"] if ranged else ["data_revision"]
+    same += ["end_date"] if values["kind"] in RANGES else ["data_revision"]
     found = conn.execute(
         "SELECT id, enabled FROM price_overrides WHERE "
         + " AND ".join(f"{name} = ?" for name in same),
@@ -475,6 +486,9 @@ class PriceChecksRepository:
                     _move_old_choices(conn)
                 else:
                     _rebuild_overrides(conn)
+                found = conn.execute("PRAGMA table_info(price_findings)")
+                if "factor" not in [row[1] for row in found]:
+                    conn.execute("ALTER TABLE price_findings ADD COLUMN factor REAL")
                 conn.execute(f"PRAGMA user_version = {_VERSION}")
 
     def run(self) -> PriceCheckRun | None:
@@ -583,18 +597,25 @@ class PriceChecksRepository:
         with session(self._connect) as conn:
             _save(conn, _fix_values(fix), _given(reason))
 
-    def choose_source(
+    def add_range(
         self,
         finding: PriceFinding,
-        source: Source,
+        kind: OverrideKind,
         dates: tuple[date, date],
         reason: str,
+        source: Source = "App",
+        amount: float | None = None,
     ) -> None:
-        """Use another source's prices for one stock between two days."""
-        if source == "App" or dates[0] > dates[1]:
-            raise ValueError("choose another source and dates in order")
+        """Save, change or turn back on an override of one stock's dates.
+
+        ``finding`` names the stock and the prices it is for.
+        """
+        if kind not in RANGES or (kind == "use_source") == (source == "App"):
+            raise ValueError("choose another source")
+        if dates[0] > dates[1]:
+            raise ValueError("the first day is after the last")
         values = _leave_out(finding, dates[0].isoformat(), dates[1].isoformat())
-        values |= {"kind": "use_source", "source": source}
+        values |= {"kind": kind, "source": source, "amount": amount}
         with session(self._connect) as conn:
             _save(conn, values, _given(reason))
 
@@ -653,7 +674,7 @@ class PriceChecksRepository:
             rows = conn.execute(
                 "SELECT f.security_id, f.kind, f.ticker, f.data_revision,"
                 " f.start_date, f.end_date, f.summary, f.evidence_json,"
-                " f.comparisons_json,"
+                " f.comparisons_json, f.factor,"
                 " CASE WHEN d.verdict = 'ok' THEN 'ok' WHEN o.enabled THEN 'exclude'"
                 " ELSE 'open' END, d.override_id, o.start_date, o.end_date,"
                 " COALESCE(d.note, '')"

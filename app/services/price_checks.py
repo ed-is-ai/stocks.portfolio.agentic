@@ -19,7 +19,9 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
+from typing import Literal, cast
 
 import numpy as np
 import pandas as pd
@@ -38,7 +40,9 @@ from app.repositories.historical_price_repo import (
     StoredHistoricalEvidence,
 )
 from app.repositories.price_checks_repo import (
+    RANGES,
     Kind,
+    FixKind,
     PriceChecksRepository,
     PriceComparison,
     PriceFinding,
@@ -48,7 +52,7 @@ from app.repositories.price_checks_repo import (
     SourcePrices,
 )
 from app.services.backtest.price_corrections import resolve as resolve_correction
-from app.services.backtest.price_corrections import use_source
+from app.services.backtest.price_corrections import scale_dividends, use_source
 from app.services.backtest.run_input_manifest import SourcePricesV1, SourceRowV1
 from app.services.index_membership.coverage import read_only
 
@@ -68,6 +72,10 @@ MIN_DOLLAR_VOLUME = 1_000_000
 STUCK_DAYS = 10
 #: Calendar days of missing prices worth reporting.
 GAP_DAYS = 30
+#: Two sources' dividends for a day differ by more than this share.
+DIVIDEND_GAP = 0.05
+#: This many wrong or missing dividends are worth reporting.
+MIN_DIVIDENDS = 3
 MIN_DAYS = 60
 MAX_EVIDENCE = 5
 #: Exits after which a company's own shares stop trading.
@@ -77,7 +85,11 @@ GONE = {
     "delisting": "was delisted",
 }
 
-#: Each second source's total-return ``index`` and as-traded ``traded`` close.
+#: What an override does, as the user picks it.
+Change = Literal["leave_out", "EODHD", "WIKI", "dividends", "split", "payout"]
+
+#: Each second source's total-return ``index``, as-traded ``traded`` close and
+#: dividends ``paid`` that day.
 Others = dict[Source, pd.DataFrame]
 Spans = tuple[tuple[pd.Timestamp, pd.Timestamp], ...]
 Fixes = list[PriceFix]
@@ -100,8 +112,8 @@ class Stock:
     data_revision: str
     provider: str
     spans: Spans
-    #: Daily total-return index, closes (split-adjusted and as traded) and
-    #: dollar volume by session.
+    #: Daily total-return index, closes (split-adjusted and as traded), dollar
+    #: volume, dividends paid and spin-off adjustments by session.
     prices: pd.DataFrame
 
 
@@ -359,6 +371,75 @@ def check_returns(stock: Stock, others: Others) -> list[PriceFinding]:
     return found
 
 
+def check_dividends(stock: Stock, others: Others) -> PriceFinding | None:
+    """Flag regular dividends that other sources do not confirm.
+
+    One agreeing source is enough, with two exceptions about spin-offs, whose
+    price adjustment Yahoo and EODHD sometimes apply to dividends wrongly. WIKI
+    differing by exactly that adjustment is believed even if EODHD agrees with
+    the app, and EODHD is ignored once WIKI mostly sides with the app against it.
+    """
+    prices = in_index(stock)
+    if "paid" not in prices or prices.empty:
+        return None
+    ours = prices.paid[prices.paid > 0]
+    ratios, near = {}, pd.Timedelta(days=10)
+    unpaid: pd.DatetimeIndex | None = None
+    for name, other in others.items():
+        listed = other.paid[other.paid > 0] if "paid" in other else pd.Series()
+        if listed.empty:
+            continue
+        both = ours.index.intersection(listed.index)
+        ratios[name] = (ours[both] / listed[both]).reindex(ours.index)
+        inside = listed.index.intersection(prices.index[prices.paid.notna()])
+        apart = [d for d in inside if not len(ours[d - near : d + near])]
+        unpaid = pd.DatetimeIndex(apart) if unpaid is None else unpaid.union(apart)
+    if not ratios or unpaid is None:
+        return None
+    ratio = pd.DataFrame(ratios)
+    off = (ratio - 1).abs() > DIVIDEND_GAP
+    spun = prices.spun[ours.index]
+    spin = pd.Series(False, ours.index)
+    if "WIKI" in ratio:
+        wiki = ratio["WIKI"]
+        spin = off["WIKI"] & (wiki / spun - 1).abs().lt(0.02)
+        if "EODHD" in ratio:
+            disputed = off["EODHD"] & wiki.notna()
+            if (disputed & ~off["WIKI"]).sum() > disputed.sum() / 2:
+                off["EODHD"] = False
+    agree = (ratio.notna() & ~off).any(axis=1)
+    wrong = pd.DatetimeIndex(ours.index[(off.any(axis=1) & ~agree) | spin])
+    reasons, days = [], pd.DatetimeIndex([])
+    factor = None
+    if len(wrong) >= MIN_DIVIDENDS:
+        days = days.union(wrong)
+        shown = ratio.loc[wrong].where(off.loc[wrong]).bfill(axis=1).iloc[:, 0]
+        factor = round(float((1 / shown).median()), 6)
+        if spin[wrong].mean() > 0.5:
+            factor = round(float((1 / spun[wrong]).median()), 6)
+            # The same mistake runs up to the spin-off, past where WIKI ends.
+            days = days.union(spun.index[spun == spun[wrong].iloc[-1]])
+        reasons.append(
+            f"{len(wrong)} of {len(ours)} dividends differ from another source."
+            f" The app's are usually {1 / factor:.4g} times as large."
+        )
+    if len(unpaid) >= MIN_DIVIDENDS:
+        days = days.union(unpaid)
+        reasons.append(f"The app has no record of {len(unpaid)} dividends.")
+    if not reasons:
+        return None
+
+    def line(day: pd.Timestamp) -> str:
+        found = [("App", prices.paid)] + [(n, o.paid) for n, o in others.items()]
+        listed = (f"{n} ${v[day]:,.4g}" for n, v in found if v.get(day, 0) > 0)
+        return f"{day.date()}: {', '.join(listed)}"
+
+    picked = days[np.unique(np.linspace(0, len(days) - 1, MAX_EVIDENCE).astype(int))]
+    return _finding(
+        stock, "dividends", days[0], days[-1], " ".join(reasons), map(line, picked)
+    ).model_copy(update={"factor": factor})
+
+
 def check_duplicates(stocks: list[Stock]) -> list[PriceFinding]:
     """Flag pairs of stocks whose returns are nearly the same."""
     by_id = {s.security_id: s for s in stocks}
@@ -419,13 +500,25 @@ def _prices(evidence: StoredHistoricalEvidence) -> pd.DataFrame:
                 dividend[frame.index == day] = value
         one = pd.Series(1.0, frame.index)
         index = total_return(frame.close, dividend, one)
-    traded = frame.close.copy()
+    traded, spun = frame.close.copy(), pd.Series(1.0, frame.index)
+    paid = pd.Series(0.0, frame.index)
     for action in evidence.actions:
+        day, value = str(action["session"]), float.fromhex(str(action["value"]))
+        if action["action_type"] == "dividend":
+            paid[paid.index == day] = value
+    for action in evidence.actions:
+        day, value = str(action["session"]), float.fromhex(str(action["value"]))
         if action["action_type"] == "split":
-            before = traded.index < pd.Timestamp(str(action["session"]))
-            traded[before] *= float.fromhex(str(action["value"]))
+            before = traded.index < pd.Timestamp(day)
+            traded[before] *= value
+            paid[before] *= value
+            # A real split is a simple ratio such as 3-for-2; a spin-off is not.
+            if abs(float(Fraction(value).limit_denominator(20)) - value) > 1e-6:
+                spun[before] *= value
     return pd.DataFrame(
         {
+            "paid": paid,
+            "spun": spun,
             "index": index,
             "close": frame.close,
             "traded": traded,
@@ -499,6 +592,27 @@ def _eodhd_rows(ticker: str) -> list[tuple]:
         found.append((day, *prices, (row["volume"] or 0) / later, payout, ratio))
         later *= ratio
     return found[::-1]
+
+
+def _paid(source: Source, ticker: str) -> dict[pd.Timestamp, float]:
+    """Return the dividends a second source lists, as paid that day."""
+    if source == "EODHD":
+        found: dict[str, float] = {}
+        for folder in reversed(EODHD_PRICE_DIRS):  # The first folder wins.
+            path = folder / f"{ticker.replace('.', '-')}.div.json.gz"
+            if path.exists():
+                rows = json.loads(gzip.decompress(path.read_bytes()))
+                found |= {r["date"]: r["unadjustedValue"] or 0.0 for r in rows}
+    else:
+        with closing(_wiki_connection()) as conn:
+            found = dict(
+                conn.execute(
+                    "SELECT date, ex_dividend FROM wiki_prices"
+                    " WHERE ticker = ? AND ex_dividend > 0",
+                    (ticker.replace(".", "_"),),
+                )
+            )
+    return {pd.Timestamp(day): float(value) for day, value in found.items()}
 
 
 def _wiki_rows(ticker: str) -> list[tuple]:
@@ -667,7 +781,8 @@ def check_all(
         others = second_sources(stock)
         compared += bool(others)
         one = [check_identity(stock, left), check_gap(stock, sessions)]
-        one += [check_volume(stock), *check_returns(stock, others)]
+        one += [check_volume(stock), check_dividends(stock, others)]
+        one += check_returns(stock, others)
         findings += [_compared(stock, others, f) for f in one if f is not None]
     return findings + check_duplicates(stocks), compared
 
@@ -680,21 +795,36 @@ def _load(
 ) -> Stock:
     """Read one member's pinned prices, with the user's changes to them."""
     evidence = stored = prices.get(member.data_revision)
+    choices = tuple(choices)
     for choice in choices:
-        if choice.security_id == member.security_id:
+        if choice.security_id != member.security_id:
+            continue
+        if choice.kind == "dividends":
+            if choice.data_revision == member.data_revision:
+                dates = choice.start_date, choice.end_date
+                evidence = scale_dividends(evidence, *dates, choice.amount or 0.0)
+        elif choice.kind == "use_source":
             try:
                 chosen = source_prices(stored, choice, fixes)
             except ValueError:
                 continue  # That source's file changed since; the flag returns.
             evidence = use_source(evidence, chosen) if chosen else evidence
     key = (member.security_id, member.data_revision)
+    frame = _fixed(_prices(evidence).loc[CHECK_FROM:], key, "App", fixes)
+    for choice in choices:
+        if (choice.security_id, choice.kind) == (member.security_id, "leave_out"):
+            # Nothing is held then, so its dividends do not matter.
+            used = (frame.index < pd.Timestamp(choice.start_date)) | (
+                frame.index > pd.Timestamp(choice.end_date)
+            )
+            frame = frame.assign(paid=frame.paid.where(used))
     return Stock(
         security_id=member.security_id,
         ticker=member.ticker,
         data_revision=member.data_revision,
         provider=evidence.provider,
         spans=member.spans,
-        prices=_fixed(_prices(evidence).loc[CHECK_FROM:], key, "App", fixes),
+        prices=frame,
     )
 
 
@@ -707,7 +837,9 @@ def _second_sources(wiki: sqlite3.Connection, stock: Stock, fixes: Fixes) -> Oth
     }
     key = (stock.security_id, stock.data_revision)
     return {
-        name: _fixed(prices, key, name, fixes)
+        name: _fixed(prices, key, name, fixes).assign(
+            paid=pd.Series(_paid(name, stock.ticker), dtype=float)
+        )
         for name, prices in found.items()
         if prices is not None
     }
@@ -762,7 +894,7 @@ def add_fix(repo: PriceChecksRepository, fix: PriceFix, reason: str) -> None:
 
 
 def _chosen(repo: PriceChecksRepository) -> list[PriceOverride]:
-    return [o for o in repo.overrides() if o.enabled and o.kind == "use_source"]
+    return [o for o in repo.overrides() if o.enabled and o.kind in RANGES]
 
 
 def choose_source(
@@ -781,7 +913,7 @@ def choose_source(
     if member.data_revision != finding.data_revision:
         raise ValueError(f"{finding.ticker} has new prices; check prices again first")
     _check_choice(repo, member, source, dates)
-    repo.choose_source(finding, source, dates, reason)
+    repo.add_range(finding, "use_source", dates, reason, source)
     _recheck(repo, member)
 
 
@@ -813,6 +945,80 @@ def _check_choice(
         raise ValueError(f"the app has no {member.ticker} prices on those dates")
 
 
+def _check_dividends(
+    member: Member, dates: tuple[date, date], factor: float | None
+) -> None:
+    """Raise ``ValueError`` when a dividend correction would change nothing."""
+    if factor is None or not 0 <= factor <= 100 or factor == 1:
+        raise ValueError("say what to multiply its dividends by, such as 0.755")
+    if not any(
+        action["action_type"] == "dividend"
+        and str(dates[0]) <= str(action["session"]) <= str(dates[1])
+        for action in _price_store().get(member.data_revision).actions
+    ):
+        raise ValueError(f"the app has no {member.ticker} dividends on those dates")
+
+
+def _named(ticker: str, day: date) -> Member:
+    """Return the one stock that used a ticker, telling two apart by the day."""
+    with closing(read_only(BACKTEST_DB)) as conn:
+        found = [m for m in snapshot_members(conn) if m.ticker == ticker]
+    if len(found) > 1:
+        at = pd.Timestamp(day)
+        found = [m for m in found if any(a <= at < b for a, b in m.spans)]
+    if len(found) != 1:
+        raise ValueError(f"no single {ticker} is in the prepared strategy history then")
+    return found[0]
+
+
+def add_override(
+    repo: PriceChecksRepository,
+    ticker: str,
+    change: Change,
+    dates: tuple[date, date],
+    amount: float | None,
+    reason: str,
+) -> None:
+    """Add an override for any stock, flagged or not, and check it again.
+
+    Raises ``ValueError`` when it cannot apply or no reason is given.
+    """
+    if dates[0] > dates[1]:
+        raise ValueError("the first day is after the last")
+    member = _named(ticker, dates[0])
+    if change in ("split", "payout"):
+        if amount is None or not 0 < amount <= 1000:
+            raise ValueError("a split or payout needs an amount")
+        fix = PriceFix(
+            security_id=member.security_id,
+            data_revision=member.data_revision,
+            ticker=member.ticker,
+            source="App",
+            day=dates[0],
+            kind=cast(FixKind, change),
+            amount=amount,
+        )
+        add_fix(repo, fix, reason)
+        return
+    subject = PriceFinding(
+        security_id=member.security_id,
+        kind="dividends",
+        ticker=member.ticker,
+        data_revision=member.data_revision,
+        start_date=dates[0],
+        end_date=dates[1],
+        summary="",
+    )
+    if change == "leave_out":
+        repo.add_range(subject, "leave_out", dates, reason)
+    elif change == "dividends":
+        _check_dividends(member, dates, amount)
+        repo.add_range(subject, "dividends", dates, reason, amount=amount)
+        _recheck(repo, member)
+    else:
+        choose_source(repo, subject, cast(Source, change), dates, reason)
+
+
 def _get(repo: PriceChecksRepository, override_id: int) -> PriceOverride:
     for item in repo.overrides():
         if item.id == override_id:
@@ -828,6 +1034,21 @@ def _current(security_id: str) -> Member | None:
         return None
 
 
+def _check_again(
+    repo: PriceChecksRepository, member: Member, item: PriceOverride
+) -> None:
+    """Raise ``ValueError`` when an override can no longer apply."""
+    dates = item.start_date, item.end_date
+    if item.kind == "use_source":
+        _check_choice(repo, member, item.source, dates)
+    elif item.kind == "dividends":
+        if member.data_revision != item.data_revision:
+            raise ValueError(f"{item.ticker} has new prices; edit it to confirm it")
+        _check_dividends(member, dates, item.amount)
+    elif item.fix is not None:
+        _check_fix(member, item.fix)
+
+
 def switch_override(
     repo: PriceChecksRepository, override_id: int, enabled: bool, note: str
 ) -> None:
@@ -840,16 +1061,13 @@ def switch_override(
     if item.kind == "leave_out":
         repo.switch(override_id, enabled, note)
         return
-    if enabled and item.fix is None:
-        dates = item.start_date, item.end_date
-        _check_choice(repo, _member(item.security_id), item.source, dates)
-    elif enabled and item.fix is not None:
-        _check_fix(_member(item.security_id), item.fix)
+    if enabled:
+        _check_again(repo, _member(item.security_id), item)
     repo.switch(override_id, enabled, note)
     member = _current(item.security_id)
-    # A split or payout for replaced prices changes nothing that needs checking.
+    # A change to prices since replaced does nothing that needs checking.
     if member is not None and (
-        item.fix is None or member.data_revision == item.data_revision
+        item.kind == "use_source" or member.data_revision == item.data_revision
     ):
         _recheck(repo, member)
 
@@ -865,13 +1083,15 @@ def edit_override(
     Choosing the dates again also confirms them for the stock's current prices.
     """
     item, member = _get(repo, override_id), None
-    if dates is not None:
+    if dates is not None and item.kind in RANGES:
         member = _current(item.security_id)
-        if member is not None and item.kind == "use_source" and item.enabled:
-            _check_choice(repo, member, item.source, dates)
+    if dates is not None and member is not None and item.enabled:
+        changes = {"data_revision": member.data_revision}
+        changes |= {"start_date": dates[0], "end_date": dates[1]}
+        _check_again(repo, member, item.model_copy(update=changes))
     revision = None if member is None else member.data_revision
     repo.edit(override_id, reason, dates, revision)
-    if member is not None and item.kind == "use_source":
+    if member is not None and item.kind != "leave_out":
         _recheck(repo, member)
 
 
@@ -883,8 +1103,11 @@ def _recheck(repo: PriceChecksRepository, member: Member) -> None:
             **f.model_dump(include=set(PriceFinding.model_fields) - {"comparisons"})
         )
         for f in repo.findings()
-        if f.security_id == stock.security_id and f.kind not in ("disagree", "jump")
+        if f.security_id == stock.security_id
+        and f.kind not in ("disagree", "jump", "dividends")
     ]
+    dividends = check_dividends(stock, others)
+    kept += [dividends] if dividends else []
     found = [_compared(stock, others, f) for f in kept + check_returns(stock, others)]
     repo.replace_stock(stock.security_id, found)
 

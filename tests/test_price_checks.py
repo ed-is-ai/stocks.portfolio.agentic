@@ -4,6 +4,7 @@ import gzip
 import json
 import sqlite3
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -132,6 +133,40 @@ def test_returns_flag_an_unconfirmed_jump_and_a_different_company() -> None:
         _stock(), {"WIKI": _source(_stock(seed=2).prices["index"])}
     )
     assert other.kind == "disagree" and "another company" in other.summary
+
+
+def _paying(ours: Stock, amount: float, spun: float = 1.0) -> Stock:
+    """The stock paying ``amount`` every 60 days, before a spin-off if any."""
+    paid = pd.Series(0.0, DAYS)
+    paid.iloc[10::60] = amount
+    return replace(ours, prices=ours.prices.assign(paid=paid, spun=spun))
+
+
+def test_dividends_are_weighed_between_sources() -> None:
+    ours = _paying(_stock(), 1.324, spun=1.324)
+    same, less = ours.prices, _paying(_stock(), 1.0).prices
+    check = checks.check_dividends
+    assert check(ours, {}) is None
+    assert check(ours, {"EODHD": same}) is None
+    # Any one source agreeing settles an ordinary difference.
+    plain = _paying(_stock(), 1.324)
+    assert check(plain, {"EODHD": same, "WIKI": less}) is None
+    # WIKI off by exactly the spin-off beats EODHD, which copies the mistake.
+    found = check(ours, {"EODHD": same, "WIKI": less})
+    assert found is not None and found.factor == pytest.approx(1 / 1.324, abs=1e-6)
+    assert found.evidence[0] == f"{DAYS[10].date()}: App $1.324, EODHD $1.324, WIKI $1"
+    short = check(ours, {"EODHD": same, "WIKI": less.iloc[:400]})
+    assert short is not None and short.end_date == found.end_date
+    # The other way round, WIKI clears the app, even on days it does not reach.
+    until = same.iloc[:400]
+    assert check(ours, {"EODHD": less, "WIKI": until}) is None
+    # Missing dividends count, unless those dates are left out.
+    none = _paying(_stock(), 0.0)
+    missing = check(none, {"EODHD": less})
+    assert missing is not None and missing.factor is None
+    assert "no record of 10 dividends" in missing.summary
+    left_out = replace(none, prices=none.prices.assign(paid=np.nan))
+    assert check(left_out, {"EODHD": less}) is None
 
 
 def test_duplicates_name_the_twin() -> None:
@@ -528,22 +563,24 @@ def test_the_first_versions_choices_become_overrides_once(tmp_path: Path) -> Non
 def test_the_second_version_keeps_its_overrides(
     tmp_path: Path, repo: PriceChecksRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    old = store._OVERRIDES.replace("'use_source', ", "").replace(", 'use_source'", "")
+    old = store._OVERRIDES.replace("'use_source', 'dividends', ", "")
+    old = old.replace(", 'use_source'", "")
     path = tmp_path / "checks.db"
     with sqlite3.connect(path) as conn:
         conn.execute("DROP TABLE price_overrides")
         conn.execute(old.format(name="price_overrides"))
+        conn.execute("ALTER TABLE price_findings DROP COLUMN factor")
         conn.execute("PRAGMA user_version = 1")
     dates = date(2010, 1, 4), date(2011, 1, 4)
     repo.decide(_finding(), "exclude", *dates, "reused")
     repo.add_fix(_fix(source="App", kind="payout", amount=3.97), "missed")
     before = repo.overrides(), repo.audit()
     with pytest.raises(sqlite3.IntegrityError):
-        repo.choose_source(_finding("BBB"), "EODHD", dates, "right")
+        repo.add_range(_finding("BBB"), "use_source", dates, "right", "EODHD")
     repo.ensure_schema()
     repo.ensure_schema()
     assert (repo.overrides(), repo.audit()) == before
-    repo.choose_source(_finding("BBB"), "EODHD", dates, "right")
+    repo.add_range(_finding("BBB"), "use_source", dates, "right", "EODHD")
     with sqlite3.connect(path) as conn, pytest.raises(sqlite3.IntegrityError):
         conn.execute("DELETE FROM price_overrides")
 
@@ -551,12 +588,21 @@ def test_the_second_version_keeps_its_overrides(
 def test_one_day_has_one_source(repo: PriceChecksRepository) -> None:
     def choose(source: Source, first: int, last: int) -> None:
         dates = date(2010, 1, first), date(2010, 1, last)
-        repo.choose_source(_finding(), source, dates, "right")
+        repo.add_range(_finding(), "use_source", dates, "right", source)
+
+    january = date(2010, 1, 4), date(2010, 1, 29)
+    february = date(2010, 1, 29), date(2010, 2, 26)
+    repo.add_range(_finding("BBB"), "dividends", january, "x", amount=0)
+    with pytest.raises(ValueError, match="a dividend correction is already used"):
+        repo.add_range(_finding("BBB"), "dividends", february, "x", amount=2)
+    with pytest.raises(ValueError, match="a dividend correction is already used"):
+        repo.add_range(_finding("BBB"), "use_source", february, "x", "WIKI")
+    repo.switch(repo.overrides()[0].id, False, "x")
 
     choose("EODHD", 4, 8)
     choose("EODHD", 4, 8)  # Saying it again changes nothing.
     choose("WIKI", 11, 12)
-    (one, two) = sorted(repo.overrides(), key=lambda o: o.start_date)
+    one, two = [o for o in repo.overrides() if o.ticker == "AAA"]
     fix = _fix(source="App", kind="payout", day=date(2010, 1, 5))
     for clash in (
         lambda: choose("WIKI", 8, 9),
@@ -565,7 +611,7 @@ def test_one_day_has_one_source(repo: PriceChecksRepository) -> None:
     ):
         with pytest.raises(ValueError, match="EODHD is already used on 2010-01-04"):
             clash()
-    assert sorted(repo.overrides(), key=lambda o: o.start_date) == [one, two]
+    assert [o for o in repo.overrides() if o.ticker == "AAA"] == [one, two]
     repo.add_fix(fix.model_copy(update={"source": "EODHD"}), "x")
 
     repo.switch(one.id, False, "x")

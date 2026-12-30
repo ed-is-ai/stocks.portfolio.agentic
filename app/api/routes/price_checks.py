@@ -21,7 +21,9 @@ from app.repositories.price_checks_repo import (
     Status,
 )
 from app.services.price_checks import (
+    Change,
     add_fix,
+    add_override,
     choose_source,
     edit_override,
     open_repository,
@@ -38,6 +40,7 @@ KIND_LABELS: dict[Kind, str] = {
     "identity": "Maybe another company",
     "disagree": "Sources disagree",
     "jump": "Unconfirmed jump",
+    "dividends": "Dividends look wrong",
     "volume": "Hardly trades",
     "gap": "Missing days",
     "duplicate": "Same as another",
@@ -231,6 +234,34 @@ def choose_price_source(
             repo.decide(finding, "ok", start, end, f"Use the app's: {note.strip()}")
 
     error = _attempt(repo, finding.ticker, choose)
+    return _render(request, repo, status, kind, page, error)
+
+
+@router.post(
+    "/data-quality/prices/add",
+    response_class=HTMLResponse,
+    dependencies=[Depends(require_local_or_token)],
+)
+def add_price_override(
+    request: Request,
+    repo: RepoDep,
+    ticker: Annotated[str, Form(max_length=20)],
+    change: Annotated[Change, Form()],
+    start: Annotated[date, Form()],
+    end: Annotated[date | None, Form()] = None,
+    amount: Annotated[float | None, Form(ge=0, le=1000, allow_inf_nan=False)] = None,
+    note: Annotated[str, Form(max_length=500)] = "",
+    status: Status = "open",
+    kind: KindFilter = "all",
+    page: Annotated[int, Query(ge=1)] = 1,
+) -> HTMLResponse:
+    """Add an override for any stock, whether or not it was flagged."""
+    ticker, dates = ticker.strip().upper(), (start, end or start)
+    error = _attempt(
+        repo,
+        ticker,
+        lambda: add_override(repo, ticker, change, dates, amount, note),
+    )
     return _render(request, repo, status, kind, page, error)
 
 
