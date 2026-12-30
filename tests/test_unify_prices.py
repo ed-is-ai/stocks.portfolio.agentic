@@ -157,20 +157,26 @@ def test_a_chosen_source_that_does_not_fit_is_refused() -> None:
         ("SP500_DATA", 10, 20, "already the source"),
     ):
         with pytest.raises(ValueError, match=why):
-            unifier.unify(COMPANY, histories, [_choice(source, first, last)])
+            unifier.unify(
+                COMPANY, histories, [_choice(source, first, last)], strict=True
+            )
 
 
-def test_a_chosen_source_that_does_not_line_up_is_used_and_flagged() -> None:
+def test_a_chosen_source_that_does_not_line_up_is_flagged_and_not_used() -> None:
     days = [_day(n) for n in range(300)]
     ours = _rows(range(300))
     ours[15:] = [r._replace(close=r.close * 3) for r in ours[15:]]
+    ours[5] = ours[5]._replace(close=ours[5].close * 2)
     histories: dict[Code, History] = {LISTED: ours, OTHER: _rows(range(300), 9.0)}
-    found = unifier.unify(COMPANY, histories, [_choice("EODHD", 10, 20)])
-    assert found.rows[20].close == pytest.approx(_rows(range(300))[20].close)
+    good = _choice("EODHD", 4, 6)
+    found = unifier.unify(COMPANY, histories, [_choice("EODHD", 10, 20), good])
+    assert found.rows[20].close == ours[20].close
+    # Another choice for the same company still counts.
+    assert found.rows[5].close == pytest.approx(_rows(range(300))[5].close)
     flag = unifier.check_match(found, histories, days)
     assert flag is not None
-    assert "does not line up" in flag.summary
-    assert f"+200% on {_day(21)}" in flag.summary
+    assert f"not used for {_day(10)} to {_day(20)}" in flag.summary
+    assert "+200%" in flag.summary
     assert [str(c.end) for c in flag.comparisons] == [_day(21)]
 
 

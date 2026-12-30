@@ -156,10 +156,12 @@ class Stretch(BaseModel):
 
 
 class Doubt(NamedTuple):
-    """Where dates the user chose another source for do not line up with the rest."""
+    """Why a source the user chose is not used, or could not be checked fully."""
 
     text: str
-    day: str
+    #: The day to look at, when the source has prices around it.
+    code: Code | None = None
+    day: str = ""
 
 
 class Unified(NamedTuple):
@@ -169,7 +171,7 @@ class Unified(NamedTuple):
     rows: list[Day]
     origins: list[Origin]
     matches: list[Match]
-    doubts: tuple[tuple[Code, Doubt], ...] = ()
+    doubts: tuple[Doubt, ...] = ()
 
 
 def company_key(company: TickerCompany) -> str:
@@ -309,43 +311,6 @@ def _add_dividends(
             rows[index] = row._replace(dividend=found.dividend * scale)
 
 
-def _lined_up(
-    rows: Sequence[Day], theirs: Mapping[str, Day], picked: Sequence[int], name: str
-) -> tuple[float, list[Doubt]]:
-    """Return the scale that fits chosen dates in, and any side that still does not.
-
-    Each side is judged on its nearest day that both histories have.
-    """
-    sides = (range(picked[0] - 1, -1, -1), range(picked[-1] + 1, len(rows)))
-    near = [next((i for i in side if rows[i].day in theirs), None) for side in sides]
-    scales = {
-        i: rows[i].close / theirs[rows[i].day].close for i in near if i is not None
-    }
-    # Prices as quoted, if either side agrees with them; else our scale before.
-    asis = any(abs(scale - 1) <= MOVE_GAP for scale in scales.values())
-    scale = 1.0 if asis or not scales else scales[min(scales)]
-    doubts = []
-    for side, found in zip(sides, near):
-        if not side:
-            continue  # Nothing of ours there to line up with.
-        # The day whose move goes from one source to the other.
-        edge = rows[picked[0] if side.step < 0 else side[0]].day
-        if found is None:
-            text = f"{name} has no days on one side of your dates to line up with"
-            doubts.append(Doubt(f"{text}, so check the move on {edge}.", edge))
-        elif abs(scales[found] / scale - 1) > MOVE_GAP:
-            step = (
-                scale / scales[found] if side.step < 0 else scales[found] / scale
-            ) - 1
-            text = f"{name} does not line up with the prices next to your dates"
-            doubts.append(
-                Doubt(
-                    f"{text}: that alone moves the price {step:+.0%} on {edge}.", edge
-                )
-            )
-    return scale, doubts
-
-
 def _use_choice(
     rows: list[Day],
     origins: list[Origin],
@@ -353,10 +318,11 @@ def _use_choice(
     code: Code,
     other: History,
 ) -> list[Doubt]:
-    """Replace the chosen dates, lined up with the prices on either side of them.
+    """Replace the chosen dates, at the scale of the prices next to them.
 
-    Returns where they do not line up. Raises ``ValueError`` when the source lacks
-    a price on a chosen day.
+    A source that does not line up on both sides would add a jump that never
+    happened, so nothing is replaced then. Returns that, or a side that could not be
+    checked. Raises ``ValueError`` when the source lacks a price on a chosen day.
     """
     theirs = {r.day: r for r in other}
     first, last = str(choice.start_date), str(choice.end_date)
@@ -367,7 +333,27 @@ def _use_choice(
     for i in picked:
         if rows[i].day not in theirs:
             raise ValueError(f"{name} has no price on {rows[i].day}")
-    scale, doubts = _lined_up(rows, theirs, picked, name)
+    # Each side is judged on its nearest day that both histories have.
+    sides = (range(picked[0] - 1, -1, -1), range(picked[-1] + 1, len(rows)))
+    doubts, scales = [], []
+    for side, edge in zip(sides, (picked[0], picked[-1] + 1)):
+        near = next((i for i in side if rows[i].day in theirs), None)
+        if near is not None:
+            scales.append(rows[near].close / theirs[rows[near].day].close)
+        elif side:
+            day = rows[edge].day
+            text = f"{name} has no days on one side of your dates to line up with"
+            doubts.append(Doubt(f"{text}, so check the move on {day}.", code, day))
+    step = scales[-1] / scales[0] - 1 if scales else 0.0
+    if abs(step) > MOVE_GAP:
+        day = rows[picked[-1] + 1].day
+        text = (
+            f"{name} is not used for {first} to {last}. It does not line up with the"
+            f" prices on both sides, and would add a false {step:+.0%} move. Edit"
+            " its dates under Overrides to start and end where both sources agree."
+        )
+        return [Doubt(text, code, day)]
+    scale = scales[0] if scales and abs(scales[0] - 1) > MOVE_GAP else 1.0
     for i in picked:
         row, found = rows[i], theirs[rows[i].day]
         close = found.close * scale
@@ -384,15 +370,34 @@ def _use_choice(
     return doubts
 
 
+def _matching(
+    company: TickerCompany, choice: PriceOverride, matches: list[Match]
+) -> Code:
+    """Return the chosen source's history of the same shares.
+
+    Raises ``ValueError`` when it has none.
+    """
+    name = SOURCE_NAMES[choice.source]
+    if choice.source == company.price_source:
+        raise ValueError(f"{name} is already the source of these prices")
+    for m in matches:
+        if m.source == choice.source and m.verdict in ("same", "unsure"):
+            return m.source, m.code
+    raise ValueError(f"{name} has no history that matches {company.company}")
+
+
 def unify(
     company: TickerCompany,
     histories: Mapping[Code, History],
     choices: Iterable[PriceOverride] = (),
+    *,
+    strict: bool = False,
 ) -> Unified:
     """Match and join one company's histories.
 
-    Raises ``ValueError`` when the listed source has no prices, or a chosen one is
-    not the same shares or has no price on a date it was chosen for.
+    A choice that does not fit is left out and returned as a doubt. Raises
+    ``ValueError`` when the listed source has no prices and, if ``strict``, when a
+    chosen one is not the same shares or has no price on a date it was chosen for.
     """
     until = company.end_date.isoformat()
     listed: Code = (company.price_source, company.price_ticker)
@@ -419,24 +424,16 @@ def unify(
         partly = [(m.source, m.code) for m in matches if m.verdict != "too short"]
         for code in partly:  # Its steady stretches are matched one by one.
             _add_volume(rows, origins, code, others[code])
-    doubts: list[tuple[Code, Doubt]] = []
+    doubts: list[Doubt] = []
     chosen = sorted(choices, key=lambda c: c.start_date)
     for choice in chosen:
-        name = SOURCE_NAMES[choice.source]
-        if choice.source == company.price_source:
-            raise ValueError(f"{name} is already the source of these prices")
-        code = next(
-            (
-                (m.source, m.code)
-                for m in matches
-                if m.source == choice.source and m.verdict in ("same", "unsure")
-            ),
-            None,
-        )
-        if code is None:
-            raise ValueError(f"{name} has no history that matches {company.company}")
-        found = _use_choice(rows, origins, choice, code, others[code])
-        doubts.extend((code, doubt) for doubt in found)
+        try:
+            code = _matching(company, choice, matches)
+            doubts += _use_choice(rows, origins, choice, code, others[code])
+        except ValueError as problem:
+            if strict:
+                raise
+            doubts.append(Doubt(f"Your chosen source is not used: {problem}."))
     if company.price_source == "SP500_DATA":
         _settle_volume(rows, origins)
     if not any(r.dividend for r in base):
@@ -535,20 +532,16 @@ def check_match(
     found: Unified,
     histories: Mapping[Code, History],
     sessions: Iterable[str],
-    problem: str | None = None,
 ) -> PriceFinding | None:
     """Flag a company whose match is in doubt or leaves days unusable.
 
-    ``sessions`` are the trading days it was in the index. ``problem`` says why the
-    user's choices could not be used.
+    ``sessions`` are the trading days it was in the index.
     """
     company = found.company
     same = [m for m in found.matches if m.verdict == "same"]
     unsure = [m for m in found.matches if m.verdict == "unsure"]
     reasons: list[str] = []
-    if problem:
-        reasons.append(f"Your chosen source is not used: {problem}.")
-    reasons.extend(doubt.text for _, doubt in found.doubts)
+    reasons.extend(doubt.text for doubt in found.doubts)
     apart = _unexplained(same, histories)
     for m, days in apart:
         reasons.append(
@@ -588,13 +581,13 @@ def check_match(
     if not reasons:
         return None
     shown: list[PriceComparison] = []
-    if found.doubts:
-        by_code = {(m.source, m.code): m for m in found.matches}
-        for code, doubt in found.doubts:
-            shown += _comparison(by_code[code], [doubt.day], found, histories)
-    elif apart:
+    by_code = {(m.source, m.code): m for m in found.matches}
+    for doubt in found.doubts:
+        if doubt.code is not None:
+            shown += _comparison(by_code[doubt.code], [doubt.day], found, histories)
+    if apart and not shown:
         shown = _comparison(*apart[0], found, histories)[:5]
-    elif unsure:
+    elif unsure and not shown:
         shown = _comparison(unsure[0], unsure[0].worst, found, histories)
     return PriceFinding(
         security_id=company_key(company),
@@ -844,14 +837,8 @@ def _membership() -> IndexMembershipRepository:
 def _unify_listed(
     company: TickerCompany, sources: PriceSources, choices: Sequence[PriceOverride]
 ) -> tuple[Unified, PriceFinding | None]:
-    """Join one company; choices that no longer fit are flagged, not used."""
-    histories, problem = sources.histories(company), None
-    try:
-        found = unify(company, histories, choices)
-    except ValueError as error:
-        if not choices:
-            raise
-        found, problem = unify(company, histories), str(error)
+    histories = sources.histories(company)
+    found = unify(company, histories, choices)
     renames = load_renames()
     codes = [
         company.ticker,
@@ -861,7 +848,7 @@ def _unify_listed(
         i for code in codes for i in _membership().intervals_for(INDEX_ID, code)
     ]
     days = _member_days(company, rename_intervals(intervals, renames))
-    return found, check_match(found, histories, days, problem)
+    return found, check_match(found, histories, days)
 
 
 def unify_all(repo: PriceChecksRepository, archive: Path = WIKI_PRICES_DB) -> int:
@@ -900,7 +887,7 @@ def check_choice(repo: PriceChecksRepository, choice: PriceOverride) -> None:
     ):
         raise ValueError(f"{company.ticker} has no prices on those dates")
     kept = [c for c in _choices(repo)[choice.security_id] if c.id != choice.id]
-    unify(company, PriceSources().histories(company), [*kept, choice])
+    unify(company, PriceSources().histories(company), [*kept, choice], strict=True)
 
 
 class NotJoinedError(RuntimeError):

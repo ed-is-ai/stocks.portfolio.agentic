@@ -146,8 +146,9 @@ A match that agrees overall is still flagged for any day since 2000 that is more
 
 To answer a flag, mark it fine or choose a source for some dates. Both need a reason.
 Only a source that matches and has a price on every chosen day can be chosen. It is
-put at the scale of the prices next to the dates. If it cannot line up on both sides,
-it is still used, and the step in the price is flagged with its size and day. Where it has only closes, the volume
+put at the scale of the prices next to the dates. If it does not line up on both
+sides it would add a move that never happened, so it is not used: the choice is kept
+and flagged until its dates change. Where it has only closes, the volume
 there was is kept. A choice that stops fitting after a new download is not used, and
 is flagged.
 A choice is an ordinary override: it joins that company's prices again at once, can be
