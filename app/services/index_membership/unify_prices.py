@@ -155,6 +155,13 @@ class Stretch(BaseModel):
     dividends: str
 
 
+class Doubt(NamedTuple):
+    """Where dates the user chose another source for do not line up with the rest."""
+
+    text: str
+    day: str
+
+
 class Unified(NamedTuple):
     """One company's joined history and how it was made."""
 
@@ -162,6 +169,7 @@ class Unified(NamedTuple):
     rows: list[Day]
     origins: list[Origin]
     matches: list[Match]
+    doubts: tuple[tuple[Code, Doubt], ...] = ()
 
 
 def company_key(company: TickerCompany) -> str:
@@ -301,8 +309,41 @@ def _add_dividends(
             rows[index] = row._replace(dividend=found.dividend * scale)
 
 
-def _step(before: Day, after: Day) -> float:
-    return after.close * after.split / before.close
+def _lined_up(
+    rows: Sequence[Day], theirs: Mapping[str, Day], picked: Sequence[int], name: str
+) -> tuple[float, list[Doubt]]:
+    """Return the scale that fits chosen dates in, and any side that still does not.
+
+    Each side is judged on its nearest day that both histories have.
+    """
+    sides = (range(picked[0] - 1, -1, -1), range(picked[-1] + 1, len(rows)))
+    near = [next((i for i in side if rows[i].day in theirs), None) for side in sides]
+    scales = {
+        i: rows[i].close / theirs[rows[i].day].close for i in near if i is not None
+    }
+    # Prices as quoted, if either side agrees with them; else our scale before.
+    asis = any(abs(scale - 1) <= MOVE_GAP for scale in scales.values())
+    scale = 1.0 if asis or not scales else scales[min(scales)]
+    doubts = []
+    for side, found in zip(sides, near):
+        if not side:
+            continue  # Nothing of ours there to line up with.
+        # The day whose move goes from one source to the other.
+        edge = rows[picked[0] if side.step < 0 else side[0]].day
+        if found is None:
+            text = f"{name} has no days on one side of your dates to line up with"
+            doubts.append(Doubt(f"{text}, so check the move on {edge}.", edge))
+        elif abs(scales[found] / scale - 1) > MOVE_GAP:
+            step = (
+                scale / scales[found] if side.step < 0 else scales[found] / scale
+            ) - 1
+            text = f"{name} does not line up with the prices next to your dates"
+            doubts.append(
+                Doubt(
+                    f"{text}: that alone moves the price {step:+.0%} on {edge}.", edge
+                )
+            )
+    return scale, doubts
 
 
 def _use_choice(
@@ -311,29 +352,22 @@ def _use_choice(
     choice: PriceOverride,
     code: Code,
     other: History,
-) -> None:
+) -> list[Doubt]:
     """Replace the chosen dates, lined up with the prices on either side of them.
 
-    Raises ``ValueError`` when the source lacks a day or cannot be lined up, since
-    that would add a jump that never happened.
+    Returns where they do not line up. Raises ``ValueError`` when the source lacks
+    a price on a chosen day.
     """
     theirs = {r.day: r for r in other}
     first, last = str(choice.start_date), str(choice.end_date)
     picked = [i for i, r in enumerate(rows) if first <= r.day <= last]
     if not picked:
-        return
-    around = [i for i in (picked[0] - 1, picked[-1] + 1) if 0 <= i < len(rows)]
+        return []
     name = label(*code)
-    for i in picked + around:
+    for i in picked:
         if rows[i].day not in theirs:
             raise ValueError(f"{name} has no price on {rows[i].day}")
-    scales = [rows[i].close / theirs[rows[i].day].close for i in around] or [1.0]
-    if abs(scales[-1] / scales[0] - 1) > MOVE_GAP:
-        raise ValueError(
-            f"{name} does not line up with the prices just before and after those"
-            " dates; choose dates that start and end where both sources agree"
-        )
-    scale = 1.0 if abs(scales[0] - 1) <= MOVE_GAP else scales[0]
+    scale, doubts = _lined_up(rows, theirs, picked, name)
     for i in picked:
         row, found = rows[i], theirs[rows[i].day]
         close = found.close * scale
@@ -347,6 +381,7 @@ def _use_choice(
             row.day, *shape, close, volume, found.dividend * scale, found.split
         )
         origins[i] = Origin(name, origin, name)
+    return doubts
 
 
 def unify(
@@ -357,7 +392,7 @@ def unify(
     """Match and join one company's histories.
 
     Raises ``ValueError`` when the listed source has no prices, or a chosen one is
-    not the same shares or does not fit the dates it was chosen for.
+    not the same shares or has no price on a date it was chosen for.
     """
     until = company.end_date.isoformat()
     listed: Code = (company.price_source, company.price_ticker)
@@ -384,6 +419,7 @@ def unify(
         partly = [(m.source, m.code) for m in matches if m.verdict != "too short"]
         for code in partly:  # Its steady stretches are matched one by one.
             _add_volume(rows, origins, code, others[code])
+    doubts: list[tuple[Code, Doubt]] = []
     chosen = sorted(choices, key=lambda c: c.start_date)
     for choice in chosen:
         name = SOURCE_NAMES[choice.source]
@@ -399,7 +435,8 @@ def unify(
         )
         if code is None:
             raise ValueError(f"{name} has no history that matches {company.company}")
-        _use_choice(rows, origins, choice, code, others[code])
+        found = _use_choice(rows, origins, choice, code, others[code])
+        doubts.extend((code, doubt) for doubt in found)
     if company.price_source == "SP500_DATA":
         _settle_volume(rows, origins)
     if not any(r.dividend for r in base):
@@ -409,7 +446,7 @@ def unify(
     if chosen:  # What is still in doubt is about the prices as they are now.
         again = {(m.source, m.code): m for m in matches}
         matches = [compare(code, rows, others[code]) for code in again]
-    return Unified(company, rows, origins, matches)
+    return Unified(company, rows, origins, matches, tuple(doubts))
 
 
 def stretches(found: Unified) -> list[Stretch]:
@@ -511,6 +548,7 @@ def check_match(
     reasons: list[str] = []
     if problem:
         reasons.append(f"Your chosen source is not used: {problem}.")
+    reasons.extend(doubt.text for _, doubt in found.doubts)
     apart = _unexplained(same, histories)
     for m, days in apart:
         reasons.append(
@@ -550,7 +588,11 @@ def check_match(
     if not reasons:
         return None
     shown: list[PriceComparison] = []
-    if apart:
+    if found.doubts:
+        by_code = {(m.source, m.code): m for m in found.matches}
+        for code, doubt in found.doubts:
+            shown += _comparison(by_code[code], [doubt.day], found, histories)
+    elif apart:
         shown = _comparison(*apart[0], found, histories)[:5]
     elif unsure:
         shown = _comparison(unsure[0], unsure[0].worst, found, histories)

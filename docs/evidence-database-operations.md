@@ -145,8 +145,9 @@ A match that agrees overall is still flagged for any day since 2000 that is more
 10 points apart and that no other matched source confirms: usually a missed split.
 
 To answer a flag, mark it fine or choose a source for some dates. Both need a reason.
-Only a source that matches can be chosen, and it must line up with the prices just
-before and after the dates, or it is refused. Where it has only closes, the volume
+Only a source that matches and has a price on every chosen day can be chosen. It is
+put at the scale of the prices next to the dates. If it cannot line up on both sides,
+it is still used, and the step in the price is flagged with its size and day. Where it has only closes, the volume
 there was is kept. A choice that stops fitting after a new download is not used, and
 is flagged.
 A choice is an ordinary override: it joins that company's prices again at once, can be

@@ -127,7 +127,8 @@
       <label>Last day <input type="date" name="end" value="{{ f.end_date if f.kind == 'matching' else f.comparisons|map(attribute='end')|max }}" required class="form-control form-control-sm"></label>
       <label>Reason <input type="text" name="note" maxlength="500" required class="form-control form-control-sm"></label>
       <p class="dq-note">Its payouts and splits replace the app's on these dates, so check its return
-        in the table first. A drop with no payout can mean that source missed one.</p>
+        in the table first. A drop with no payout can mean that source missed one.
+        {% if f.kind == "matching" %}If it does not line up with the prices on either side, it is still used and flagged.{% endif %}</p>
       <button type="submit" class="sm-btn sm-btn-primary">Use it and check again</button>
     </form>
   </details>

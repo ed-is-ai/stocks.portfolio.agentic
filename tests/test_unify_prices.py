@@ -146,21 +146,51 @@ def test_a_chosen_source_that_does_not_fit_is_refused() -> None:
     drifting = [
         r._replace(close=r.close * 1.05**n) for n, r in enumerate(_rows(range(300)))
     ]
-    ours = _rows(range(300))
-    ours[15:] = [r._replace(close=r.close * 3) for r in ours[15:]]
     histories: dict[Code, History] = {
-        LISTED: ours,
+        LISTED: _rows(range(300)),
         OTHER: _rows(range(200), 9.0),
         ("WIKI", "OLD"): drifting,
     }
     for source, first, last, why in (
         ("EODHD", 190, 210, "EODHD OLD has no price"),
-        ("EODHD", 10, 20, "does not line up"),
         ("WIKI", 10, 20, "WIKI has no history that matches"),  # Another company.
         ("SP500_DATA", 10, 20, "already the source"),
     ):
         with pytest.raises(ValueError, match=why):
             unifier.unify(COMPANY, histories, [_choice(source, first, last)])
+
+
+def test_a_chosen_source_that_does_not_line_up_is_used_and_flagged() -> None:
+    days = [_day(n) for n in range(300)]
+    ours = _rows(range(300))
+    ours[15:] = [r._replace(close=r.close * 3) for r in ours[15:]]
+    histories: dict[Code, History] = {LISTED: ours, OTHER: _rows(range(300), 9.0)}
+    found = unifier.unify(COMPANY, histories, [_choice("EODHD", 10, 20)])
+    assert found.rows[20].close == pytest.approx(_rows(range(300))[20].close)
+    flag = unifier.check_match(found, histories, days)
+    assert flag is not None
+    assert "does not line up" in flag.summary
+    assert f"+200% on {_day(21)}" in flag.summary
+    assert [str(c.end) for c in flag.comparisons] == [_day(21)]
+
+
+def test_a_chosen_source_with_nothing_on_one_side_is_used_and_flagged() -> None:
+    days = [_day(n) for n in range(300)]
+    late = _rows(range(100, 300), 9.0, scale=2.0)
+    histories: dict[Code, History] = {LISTED: _rows(range(300)), OTHER: late}
+    found = unifier.unify(COMPANY, histories, [_choice("EODHD", 100, 120)])
+    assert [r.close for r in found.rows] == pytest.approx(
+        [r.close for r in _rows(range(300))]
+    )
+    flag = unifier.check_match(found, histories, days)
+    assert flag is not None and f"check the move on {_day(100)}" in flag.summary
+    # All of a history has nothing beside it to line up with.
+    whole = unifier.unify(
+        COMPANY,
+        histories | {OTHER: _rows(range(300), 9.0, 2.0)},
+        [_choice("EODHD", 0, 299)],
+    )
+    assert whole.doubts == ()
 
 
 def test_choosing_some_dates_keeps_volume_and_dividends_elsewhere() -> None:
