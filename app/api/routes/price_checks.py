@@ -27,7 +27,6 @@ from app.services.price_checks import (
     choose_source,
     edit_override,
     open_repository,
-    price_revision,
     start_checks,
     switch_override,
 )
@@ -165,10 +164,7 @@ def decide_price_finding(
         try:
             if first > last:
                 raise ValueError("the first day is after the last")
-            prices = None
-            if finding.kind == "reused" and verdict == "exclude":
-                prices = price_revision(finding.security_id)
-            repo.decide(finding, verdict, first, last, note.strip(), prices)
+            repo.decide(finding, verdict, first, last, note.strip())
         except ValueError as problem:
             error = f"{finding.ticker} was not saved: {problem}."
     return _render(request, repo, status, kind, page, error)

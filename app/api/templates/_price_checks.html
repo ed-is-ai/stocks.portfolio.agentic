@@ -24,9 +24,10 @@
       {% elif run.total %}Reading {{ run.done }} of {{ run.total }} stocks…
       {% else %}Starting…{% endif %}
     {% elif run and run.stalled %}The last check stopped before it finished. Run it again.
-    {% elif run and run.error %}The last check failed: {{ run.error }}
+    {% elif run and run.error and not run.partial %}The last check failed: {{ run.error }}
     {% elif run and run.checked_at %}Checked {{ run.checked }} stocks {{ run.checked_at|relative_time }};
       {{ run.compared }} had a second source to compare with.
+      {% if run.error %}Note: {{ run.error }}.{% endif %}
     {% else %}Not checked yet. It takes a minute or two.{% endif %}
   </span>
 </div>

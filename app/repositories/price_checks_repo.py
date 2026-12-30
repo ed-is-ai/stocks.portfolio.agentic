@@ -10,6 +10,7 @@ import json
 import sqlite3
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
+from itertools import groupby
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -124,12 +125,11 @@ END;
 
 #: Apart from ``_SCHEMA``, so that adding it needs no new version.
 _TICKER_IDS = """CREATE TABLE IF NOT EXISTS ticker_ids (
-    ticker       TEXT NOT NULL,
-    member_since TEXT NOT NULL,
-    figi         TEXT NOT NULL,
-    saved_on     TEXT NOT NULL,
-    matched_on   TEXT NOT NULL,
-    PRIMARY KEY (ticker, member_since)
+    ticker     TEXT NOT NULL,
+    saved_on   TEXT NOT NULL,
+    figi       TEXT NOT NULL,
+    matched_on TEXT NOT NULL,
+    PRIMARY KEY (ticker, saved_on, figi)
 )"""
 
 #: What the user decided, unlike the findings, which a check can work out again.
@@ -229,7 +229,8 @@ class AuditEntry(BaseModel):
 class SavedId(BaseModel):
     """The permanent ID a ticker had when it was first looked up.
 
-    It is blank when nobody had the ticker, so that any later owner is flagged.
+    It is blank when nobody had the ticker, so that any later owner is flagged. The
+    day it was saved tells whose it is: only a current index member's is saved.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -238,6 +239,8 @@ class SavedId(BaseModel):
     saved_on: date
     #: The last day the ticker still had this ID.
     matched_on: date
+    #: Other IDs it had after that, with the last day of each.
+    later: dict[str, date] = {}
 
 
 class PriceFinding(BaseModel):
@@ -256,6 +259,11 @@ class PriceFinding(BaseModel):
     comparisons: tuple[PriceComparison, ...] = ()
     #: What to multiply the app's dividends by to match the other sources.
     factor: float | None = None
+
+    @property
+    def prices(self) -> str:
+        """The price revision; a finding on a new owner names that owner first."""
+        return self.data_revision.rpartition("@")[2]
 
 
 class ReviewedFinding(PriceFinding):
@@ -282,6 +290,11 @@ class PriceCheckRun(BaseModel):
     checked_at: datetime | None
     checked: int
     compared: int
+
+    @property
+    def partial(self) -> bool:
+        """Whether it finished, and ``error`` only says what it could not check."""
+        return self.error is not None and self.finished_at == self.checked_at
 
     @property
     def running(self) -> bool:
@@ -437,7 +450,7 @@ def _leave_out(finding: PriceFinding, start: str, end: str) -> dict[str, object]
     return {
         "security_id": finding.security_id,
         "ticker": finding.ticker,
-        "data_revision": finding.data_revision,
+        "data_revision": finding.prices,
         "kind": "leave_out",
         "source": "App",
         "start_date": start,
@@ -576,7 +589,7 @@ class PriceChecksRepository:
     ) -> None:
         """Replace every finding and end the run, in one transaction.
 
-        ``error`` says which part of the run failed, if the rest is worth keeping.
+        ``error`` says what could not be checked, if the rest is worth keeping.
 
         ``revisions`` maps each checked stock to its current price revision, to
         mark the overrides that were made for prices since replaced.
@@ -604,29 +617,46 @@ class PriceChecksRepository:
             )
             _insert(conn, findings)
 
-    def ticker_ids(self) -> dict[tuple[str, date], SavedId]:
-        """Return each member's saved ID by ticker and first day in the index."""
+    def ticker_ids(self) -> dict[str, list[SavedId]]:
+        """Return the IDs saved for each ticker, oldest first."""
         with session(self._connect) as conn:
             rows = conn.execute(
-                "SELECT ticker, member_since, figi, saved_on, matched_on"
-                " FROM ticker_ids"
+                "SELECT ticker, saved_on, figi, matched_on FROM ticker_ids"
+                " ORDER BY saved_on, rowid"
             ).fetchall()
-        return {
-            (ticker, date.fromisoformat(since)): SavedId(
-                figi=figi, saved_on=saved, matched_on=matched
+        found: dict[str, list[SavedId]] = {}
+        for (ticker, saved), group in groupby(rows, key=lambda row: row[:2]):
+            (_, _, figi, matched), *later = group
+            item = SavedId(
+                figi=figi,
+                saved_on=saved,
+                matched_on=matched,
+                later={other: day for _, _, other, day in later},
             )
-            for ticker, since, figi, saved, matched in rows
-        }
+            found.setdefault(ticker, []).append(item)
+        return found
 
     def save_ticker_ids(self, seen: list[tuple[str, date, str]], day: date) -> None:
-        """Save each ticker, first index day and ID; a saved ID never changes."""
+        """Record the ID each ticker has, under the day its first one was saved."""
         with session(self._connect) as conn:
             conn.executemany(
-                "INSERT INTO ticker_ids VALUES (?, ?, ?, ?, ?)"
-                " ON CONFLICT DO UPDATE SET matched_on = excluded.matched_on"
-                " WHERE figi = excluded.figi",
-                [(t, f"{since}", figi, f"{day}", f"{day}") for t, since, figi in seen],
+                "INSERT INTO ticker_ids VALUES (?, ?, ?, ?)"
+                " ON CONFLICT DO UPDATE SET matched_on = excluded.matched_on",
+                [(t, f"{saved}", figi, f"{day}") for t, saved, figi in seen],
             )
+
+    def accepted_owners(self) -> dict[str, set[str]]:
+        """Return the new IDs the user marked fine, by stock."""
+        with session(self._connect) as conn:
+            rows = conn.execute(
+                "SELECT security_id, data_revision FROM price_decisions"
+                " WHERE kind = 'reused' AND verdict = 'ok'"
+            ).fetchall()
+        found: dict[str, set[str]] = {}
+        for security_id, revision in rows:
+            owners = revision.partition("@")[0].split(",")
+            found.setdefault(security_id, set()).update(owners)
+        return found
 
     def export(self) -> dict[str, list[dict[str, Any]]]:
         """Return every override, decision and audit line, to keep elsewhere."""
@@ -798,20 +828,17 @@ class PriceChecksRepository:
         start: date,
         end: date,
         note: str,
-        prices: str | None = None,
     ) -> None:
         """Mark one finding fine, or leave dates out with an override.
 
         Leaving dates out needs a reason. Findings that need the same dates share
-        one override. ``prices`` is the price revision, for a finding that is not
-        about one.
+        one override.
         """
         first, last = start.isoformat(), end.isoformat()
         with session(self._connect) as conn:
             override_id = None
             if verdict == "exclude":
                 values = _leave_out(finding, first, last)
-                values["data_revision"] = prices or finding.data_revision
                 override_id = _save(conn, values, _given(note))
             else:
                 state = finding.model_dump(mode="json", exclude={"comparisons"})

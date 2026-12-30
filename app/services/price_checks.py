@@ -913,7 +913,7 @@ def choose_source(
     no reason is given.
     """
     member = _member(finding.security_id)
-    if member.data_revision != finding.data_revision:
+    if member.data_revision != finding.prices:
         raise ValueError(f"{finding.ticker} has new prices; check prices again first")
     _check_choice(repo, member, source, dates)
     repo.add_range(finding, "use_source", dates, reason, source)
@@ -1117,19 +1117,37 @@ def _recheck(repo: PriceChecksRepository, member: Member) -> None:
 
 def _check_owners(
     repo: PriceChecksRepository, members: list[Member], stop: Event
-) -> tuple[list[PriceFinding], list[str]]:
+) -> tuple[list[PriceFinding], dict[str, str]]:
     """Flag tickers that another company has now."""
-    today = pd.Timestamp.now()
+    downloads = _downloads()
     listings = [
-        Listing(m.security_id, m.ticker, m.spans[0][0].date(), m.spans[-1][1] > today)
+        Listing(
+            m.security_id,
+            m.ticker,
+            tuple((start.date(), end.date()) for start, end in m.spans),
+            m.data_revision,
+            downloads.get(m.data_revision),
+        )
         for m in members
     ]
-    return check_ids(repo, listings, today.date(), stop)
+    return check_ids(repo, listings, date.today(), stop)
+
+
+def _downloads() -> dict[str, date]:
+    """Return when each price revision was downloaded from Yahoo by its ticker."""
+    with closing(read_only(HISTORICAL_PRICE_CACHE)) as conn:
+        return {
+            revision: date.fromisoformat(acquired[:10])
+            for revision, acquired in conn.execute(
+                "SELECT data_revision, first_acquired_at"
+                " FROM historical_price_revisions WHERE provider = 'yfinance'"
+            )
+        }
 
 
 def _finish(
     repo: PriceChecksRepository,
-    owners: Future[tuple[list[PriceFinding], list[str]]],
+    owners: Future[tuple[list[PriceFinding], dict[str, str]]],
     findings: list[PriceFinding],
     stocks: list[Stock],
     compared: int,
@@ -1138,27 +1156,20 @@ def _finish(
     while not wait([owners], timeout=30).done:
         repo.progress(len(stocks), len(stocks))  # Still going, not stalled.
     problem = owners.exception()
-    reused, unclear = ([], []) if problem else owners.result()
+    reused, unclear = ([], {}) if problem else owners.result()
     old = [
         PriceFinding(**f.model_dump(include=set(PriceFinding.model_fields)))
         for f in repo.findings()
-        if f.kind == "reused" and (problem or f.ticker in unclear)
+        if f.kind == "reused" and (problem or f.security_id in unclear)
     ]
-    error = None
-    if problem or unclear:
-        error = "the prices were checked, but not who has "
-        error += (
-            f"these tickers now: {', '.join(unclear)}"
-            if unclear
-            else (f"each ticker now ({problem or type(problem).__name__})")
-        )
+    note = None
+    if unclear:
+        note = f"no clear owner was found for {', '.join(sorted({*unclear.values()}))}"
     revisions = {s.security_id: s.data_revision for s in stocks}
-    repo.finish_run(findings + reused + old, len(stocks), compared, revisions, error)
-
-
-def price_revision(security_id: str) -> str:
-    """Return the revision of the prices backtests hold for a stock."""
-    return _member(security_id).data_revision
+    repo.finish_run(findings + reused + old, len(stocks), compared, revisions, note)
+    if problem:
+        error = "the prices were checked, but not who has each ticker now"
+        repo.fail_run(f"{error} ({problem or type(problem).__name__})")
 
 
 def run_checks(repo: PriceChecksRepository) -> None:
@@ -1185,10 +1196,11 @@ def run_checks(repo: PriceChecksRepository) -> None:
                 stocks, exits, lambda stock: _second_sources(wiki, stock, fixes)
             )
         _finish(repo, owners, findings, stocks, compared)
-    except Exception as error:
-        stop.set()
+    except BaseException as error:  # Also Ctrl-C, which would leave it running.
         repo.fail_run(str(error) or type(error).__name__)
         raise
+    finally:
+        stop.set()
 
 
 def _wiki_connection() -> sqlite3.Connection:
