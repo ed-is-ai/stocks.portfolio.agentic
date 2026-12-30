@@ -58,6 +58,19 @@ opens the evidence databases read-only. Everything the user decides lives in
 - `price_audit` records every change with its time, reason and the override as
   it was afterwards. The database refuses to edit or delete these rows.
 
+The same run asks OpenFIGI, a free public service, for the permanent ID of each
+current index member's ticker. A new member's is saved in the `ticker_ids` table,
+blank if nobody has the ticker any more, and never changes. If the ticker later has
+another ID, it is flagged as "Ticker has a new owner" from the last day the saved ID
+was seen. A merger or a new parent company can also change the ID, so look before
+leaving dates out. Members that left the index stay checked, because that is when a
+ticker is reused. Only index members are sent, never holdings.
+
+OpenFIGI does not know who had a ticker in the past, so an ID is only as good as the
+member list on the day it was saved: update the list before the first run. Back up
+`price_checks.db`: a lost ID cannot be looked up again once the ticker has a new
+owner, and the export below does not include these.
+
 The database is not in Git, but `uv run python -m app.cli.price_overrides export`
 writes the overrides, decisions and audit to `config/price_overrides.json`, which
 is. Run it and commit the file after a round of changes; the repository is public,

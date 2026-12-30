@@ -27,6 +27,7 @@ from app.services.price_checks import (
     choose_source,
     edit_override,
     open_repository,
+    price_revision,
     start_checks,
     switch_override,
 )
@@ -44,6 +45,7 @@ KIND_LABELS: dict[Kind, str] = {
     "volume": "Hardly trades",
     "gap": "Missing days",
     "duplicate": "Same as another",
+    "reused": "Ticker has a new owner",
 }
 STATUS_LABELS: dict[Status, str] = {
     "open": "To review",
@@ -163,7 +165,10 @@ def decide_price_finding(
         try:
             if first > last:
                 raise ValueError("the first day is after the last")
-            repo.decide(finding, verdict, first, last, note.strip())
+            prices = None
+            if finding.kind == "reused" and verdict == "exclude":
+                prices = price_revision(finding.security_id)
+            repo.decide(finding, verdict, first, last, note.strip(), prices)
         except ValueError as problem:
             error = f"{finding.ticker} was not saved: {problem}."
     return _render(request, repo, status, kind, page, error)
