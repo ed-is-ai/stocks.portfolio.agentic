@@ -48,11 +48,11 @@ opens the evidence databases read-only. Everything the user decides lives in
 
 - `price_findings` holds the flags, replaced by every check. `price_decisions`
   says which ones the user settled; new prices for a stock reopen its flags.
-- `price_overrides` holds what backtests change: dates to leave out, and splits
-  or payouts to add. Each has a reason and a start and end date (a split or
+- `price_overrides` holds what backtests change: dates to leave out, dates to use
+  EODHD or WIKI for instead of the app, and splits or payouts to add. Each has a reason and a start and end date (a split or
   payout has one day), and is turned on or off, never deleted. It keeps
   working when the flag it came from goes away. If a stock's prices are replaced,
-  the next check marks its overrides: left-out dates still apply, but added
+  the next check marks its overrides: left-out dates and chosen sources still apply, but added
   splits and payouts do not, because the new prices may already include them.
 - `price_audit` records every change with its time, reason and the override as
   it was afterwards. The database refuses to edit or delete these rows.
@@ -72,10 +72,19 @@ source misses a split or payout, or counts a split twice, enter it on the flag
 and name that source: the stock is checked again at once. These entries are
 overrides too, but belong to one price revision, and change no stored price. A new app backtest uses the entries for the app's own prices:
 it pins them in its run record and corrects each price read, so holdings,
-dividends and averages all follow. Entries for EODHD or WIKI only correct the
-comparison. Runs with different entries are not comparable. The prepared monthly
+dividends and averages all follow. Entries for EODHD or WIKI correct the
+comparison, and count on dates that use that source. Runs with different entries are not comparable. The prepared monthly
 scans were worked out from the stored prices, so an added split does not change
 them.
+
+"Use one source" on a flag picks whose prices to believe between two days. The
+app means its prices are right, so the flag is marked fine. EODHD or WIKI replaces
+the app's prices, volumes, payouts and splits on those days; check the return shown
+for it first, because a source can miss a payout. It must have a price on each of
+the app's days, and one day has one source. A new app backtest pins those prices
+in its run record, so a replay does not need the source's files. If the files no
+longer have them, the backtest is refused. Runs with different choices are not
+comparable, and the prepared monthly scans do not change.
 
 The checks compare tickers, not company names, so a wrong company whose prices
 start in time, trade normally and match the second source is not flagged.

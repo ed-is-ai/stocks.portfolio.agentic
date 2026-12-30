@@ -22,6 +22,7 @@ from app.repositories.price_checks_repo import (
 )
 from app.services.price_checks import (
     add_fix,
+    choose_source,
     edit_override,
     open_repository,
     start_checks,
@@ -200,6 +201,40 @@ def fix_price_source(
 
 
 @router.post(
+    "/data-quality/prices/source",
+    response_class=HTMLResponse,
+    dependencies=[Depends(require_local_or_token)],
+)
+def choose_price_source(
+    request: Request,
+    repo: RepoDep,
+    security_id: Annotated[str, Form(max_length=200)],
+    finding_kind: Annotated[Kind, Form()],
+    data_revision: Annotated[str, Form(max_length=200)],
+    source: Annotated[Source, Form()],
+    start: Annotated[date, Form()],
+    end: Annotated[date, Form()],
+    note: Annotated[str, Form(max_length=500)] = "",
+    status: Status = "open",
+    kind: KindFilter = "all",
+    page: Annotated[int, Query(ge=1)] = 1,
+) -> HTMLResponse:
+    """Choose the source to use for some dates; the app's own means "Fine"."""
+    finding = _find(repo, security_id, finding_kind, data_revision)
+
+    def choose() -> None:
+        if source != "App":
+            choose_source(repo, finding, source, (start, end), note)
+        elif not note.strip():
+            raise ValueError("say why, so the history makes sense later")
+        else:
+            repo.decide(finding, "ok", start, end, f"Use the app's: {note.strip()}")
+
+    error = _attempt(repo, finding.ticker, choose)
+    return _render(request, repo, status, kind, page, error)
+
+
+@router.post(
     "/data-quality/prices/override",
     response_class=HTMLResponse,
     dependencies=[Depends(require_local_or_token)],
@@ -239,7 +274,7 @@ def edit_price_override(
     kind: KindFilter = "all",
     page: Annotated[int, Query(ge=1)] = 1,
 ) -> HTMLResponse:
-    """Change one override's reason and, for left-out dates, its start and end."""
+    """Change one override's reason and, unless it has one day, its start and end."""
     dates = None if start is None or end is None else (start, end)
     error = _attempt(
         repo, "The override", lambda: edit_override(repo, override_id, note, dates)

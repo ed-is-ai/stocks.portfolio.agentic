@@ -13,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app.api.routes.price_checks as routes
+import app.repositories.price_checks_repo as store
 import app.services.price_checks as checks
 from app.api.app import app
 from app.repositories.price_checks_repo import (
@@ -20,6 +21,7 @@ from app.repositories.price_checks_repo import (
     PriceChecksRepository,
     PriceFinding,
     PriceFix,
+    Source,
 )
 from app.services.price_checks import Exit, Stock
 
@@ -322,7 +324,9 @@ def test_switching_a_fix_checks_the_stock_again(
     wrong = _source(_bumped(ours, 300, 2.0))
     member = checks.Member("id-AAA", "AAA", "rev-AAA", FOREVER)
 
-    def read(_: checks.Member, fixes: checks.Fixes) -> tuple[Stock, checks.Others]:
+    def read(
+        _: checks.Member, fixes: checks.Fixes, __: object = ()
+    ) -> tuple[Stock, checks.Others]:
         return ours, {
             "EODHD": checks._fixed(wrong, ("id-AAA", "rev-AAA"), "EODHD", fixes)
         }
@@ -519,6 +523,55 @@ def test_the_first_versions_choices_become_overrides_once(tmp_path: Path) -> Non
     first = repo.audit()[-1]
     assert (first.note, first.at.isoformat()) == ("why", "2026-12-28T22:00:00+00:00")
     assert len(repo.audit()) == 2
+
+
+def test_the_second_version_keeps_its_overrides(
+    tmp_path: Path, repo: PriceChecksRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = store._OVERRIDES.replace("'use_source', ", "").replace(", 'use_source'", "")
+    path = tmp_path / "checks.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP TABLE price_overrides")
+        conn.execute(old.format(name="price_overrides"))
+        conn.execute("PRAGMA user_version = 1")
+    dates = date(2010, 1, 4), date(2011, 1, 4)
+    repo.decide(_finding(), "exclude", *dates, "reused")
+    repo.add_fix(_fix(source="App", kind="payout", amount=3.97), "missed")
+    before = repo.overrides(), repo.audit()
+    with pytest.raises(sqlite3.IntegrityError):
+        repo.choose_source(_finding("BBB"), "EODHD", dates, "right")
+    repo.ensure_schema()
+    repo.ensure_schema()
+    assert (repo.overrides(), repo.audit()) == before
+    repo.choose_source(_finding("BBB"), "EODHD", dates, "right")
+    with sqlite3.connect(path) as conn, pytest.raises(sqlite3.IntegrityError):
+        conn.execute("DELETE FROM price_overrides")
+
+
+def test_one_day_has_one_source(repo: PriceChecksRepository) -> None:
+    def choose(source: Source, first: int, last: int) -> None:
+        dates = date(2010, 1, first), date(2010, 1, last)
+        repo.choose_source(_finding(), source, dates, "right")
+
+    choose("EODHD", 4, 8)
+    choose("EODHD", 4, 8)  # Saying it again changes nothing.
+    choose("WIKI", 11, 12)
+    (one, two) = sorted(repo.overrides(), key=lambda o: o.start_date)
+    fix = _fix(source="App", kind="payout", day=date(2010, 1, 5))
+    for clash in (
+        lambda: choose("WIKI", 8, 9),
+        lambda: repo.edit(two.id, "x", (date(2010, 1, 8), date(2010, 1, 12))),
+        lambda: repo.add_fix(fix, "x"),
+    ):
+        with pytest.raises(ValueError, match="EODHD is already used on 2010-01-04"):
+            clash()
+    assert sorted(repo.overrides(), key=lambda o: o.start_date) == [one, two]
+    repo.add_fix(fix.model_copy(update={"source": "EODHD"}), "x")
+
+    repo.switch(one.id, False, "x")
+    repo.add_fix(fix, "x")
+    with pytest.raises(ValueError, match="an added payout is already used on"):
+        repo.switch(one.id, True, "x")
 
 
 def test_run_starts_once_and_shows_progress(

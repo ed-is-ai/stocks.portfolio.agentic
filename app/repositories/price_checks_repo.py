@@ -21,15 +21,38 @@ Verdict = Literal["ok", "exclude"]
 Status = Literal["open", "ok", "exclude"]
 Source = Literal["App", "EODHD", "WIKI"]
 FixKind = Literal["split", "payout"]
-OverrideKind = Literal["leave_out", "split", "payout"]
+OverrideKind = Literal["leave_out", "use_source", "split", "payout"]
 
 #: A run that has not reported progress for this long has died.
 STALE_AFTER = timedelta(minutes=5)
 
-#: Schema version: 1 keeps overrides apart from decisions, with an audit.
-_VERSION = 1
+#: Schema version: 1 keeps overrides apart from decisions, with an audit; 2 lets
+#: an override choose the source to use.
+_VERSION = 2
 
-_SCHEMA = """
+_OVERRIDES = """CREATE TABLE IF NOT EXISTS {name} (
+    id            INTEGER PRIMARY KEY,
+    security_id   TEXT NOT NULL,
+    ticker        TEXT NOT NULL,
+    data_revision TEXT NOT NULL,
+    kind          TEXT NOT NULL
+        CHECK(kind IN ('leave_out', 'use_source', 'split', 'payout')),
+    source        TEXT NOT NULL CHECK(source IN ('App', 'EODHD', 'WIKI')),
+    start_date    TEXT NOT NULL,
+    end_date      TEXT NOT NULL CHECK(end_date >= start_date),
+    reason        TEXT NOT NULL,
+    amount        REAL CHECK(
+        (kind IN ('leave_out', 'use_source')) = (amount IS NULL) AND amount > 0
+    ),
+    enabled       INTEGER NOT NULL CHECK(enabled IN (0, 1)),
+    outdated      INTEGER NOT NULL DEFAULT 0 CHECK(outdated IN (0, 1))
+)"""
+_KEPT = """CREATE TRIGGER IF NOT EXISTS price_overrides_are_kept BEFORE DELETE
+ON price_overrides BEGIN
+    SELECT RAISE(ABORT, 'turn an override off instead of deleting it');
+END"""
+
+_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS price_check_run (
     singleton_id INTEGER PRIMARY KEY CHECK(singleton_id = 1),
     started_at   TEXT NOT NULL,
@@ -66,20 +89,7 @@ CREATE TABLE IF NOT EXISTS price_decisions (
     override_id   INTEGER REFERENCES price_overrides(id),
     PRIMARY KEY (security_id, kind, data_revision)
 );
-CREATE TABLE IF NOT EXISTS price_overrides (
-    id            INTEGER PRIMARY KEY,
-    security_id   TEXT NOT NULL,
-    ticker        TEXT NOT NULL,
-    data_revision TEXT NOT NULL,
-    kind          TEXT NOT NULL CHECK(kind IN ('leave_out', 'split', 'payout')),
-    source        TEXT NOT NULL CHECK(source IN ('App', 'EODHD', 'WIKI')),
-    start_date    TEXT NOT NULL,
-    end_date      TEXT NOT NULL CHECK(end_date >= start_date),
-    reason        TEXT NOT NULL,
-    amount        REAL CHECK((kind = 'leave_out') = (amount IS NULL) AND amount > 0),
-    enabled       INTEGER NOT NULL CHECK(enabled IN (0, 1)),
-    outdated      INTEGER NOT NULL DEFAULT 0 CHECK(outdated IN (0, 1))
-);
+{_OVERRIDES.format(name="price_overrides")};
 CREATE TABLE IF NOT EXISTS price_audit (
     id          INTEGER PRIMARY KEY,
     override_id INTEGER REFERENCES price_overrides(id),
@@ -89,10 +99,7 @@ CREATE TABLE IF NOT EXISTS price_audit (
     note        TEXT NOT NULL,
     state_json  TEXT NOT NULL
 );
-CREATE TRIGGER IF NOT EXISTS price_overrides_are_kept BEFORE DELETE
-ON price_overrides BEGIN
-    SELECT RAISE(ABORT, 'turn an override off instead of deleting it');
-END;
+{_KEPT};
 CREATE TRIGGER IF NOT EXISTS price_audit_no_delete BEFORE DELETE ON price_audit BEGIN
     SELECT RAISE(ABORT, 'the audit cannot be changed');
 END;
@@ -163,8 +170,8 @@ class PriceOverride(BaseModel):
 
     @property
     def fix(self) -> PriceFix | None:
-        """The split or payout, or ``None`` for dates left out."""
-        if self.kind == "leave_out" or self.amount is None:
+        """The split or payout, or ``None`` for one about a range of dates."""
+        if self.kind in ("leave_out", "use_source") or self.amount is None:
             return None
         return PriceFix(
             security_id=self.security_id,
@@ -318,6 +325,31 @@ def _change(
         _audit(conn, override_id, after.ticker, action, note, state)
 
 
+def _check_clash(conn: sqlite3.Connection, override_id: int) -> None:
+    """Refuse a chosen source that disagrees with another override that is on.
+
+    One day has one source, and a split or payout added to the app's own prices
+    says nothing on days that use another source's.
+    """
+    for one, two in (("mine", "other"), ("other", "mine")):
+        found = conn.execute(
+            "SELECT other.kind, other.source, other.start_date, other.end_date"
+            " FROM price_overrides AS mine JOIN price_overrides AS other"
+            " ON other.security_id = mine.security_id AND other.id <> mine.id"
+            " WHERE mine.id = ? AND mine.enabled AND other.enabled"
+            f" AND {one}.kind = 'use_source' AND ({two}.kind = 'use_source'"
+            f" OR ({two}.kind IN ('split', 'payout') AND {two}.source = 'App'))"
+            " AND mine.start_date <= other.end_date"
+            " AND other.start_date <= mine.end_date",
+            (override_id,),
+        ).fetchone()
+        if found is not None:
+            kind, source, start, end = found
+            what = f"{source} is" if kind == "use_source" else f"an added {kind} is"
+            when = start if start == end else f"{start} to {end}"
+            raise ValueError(f"{what} already used on {when}; turn that off first")
+
+
 def _save(
     conn: sqlite3.Connection,
     values: dict[str, object],
@@ -329,7 +361,8 @@ def _save(
     values = values | {"reason": reason}
     same = ["security_id", "kind", "source", "start_date"]
     # Another range is another override; another amount changes the same one.
-    same += ["end_date"] if values["kind"] == "leave_out" else ["data_revision"]
+    ranged = values["kind"] in ("leave_out", "use_source")
+    same += ["end_date"] if ranged else ["data_revision"]
     found = conn.execute(
         "SELECT id, enabled FROM price_overrides WHERE "
         + " AND ".join(f"{name} = ?" for name in same),
@@ -338,6 +371,7 @@ def _save(
     if found is not None:
         change = "Changed" if found[1] else "Turned on"
         _change(conn, found[0], reason, change, **values, enabled=1, outdated=0)
+        _check_clash(conn, found[0])
         return found[0]
     cursor = conn.execute(
         f"INSERT INTO price_overrides ({', '.join(values)}, enabled)"
@@ -349,6 +383,7 @@ def _save(
     assert after is not None
     state = after.model_dump(mode="json")
     _audit(conn, after.id, after.ticker, action, reason, state, at)
+    _check_clash(conn, after.id)
     return after.id
 
 
@@ -369,6 +404,18 @@ def _fix_values(fix: PriceFix) -> dict[str, object]:
     values = fix.model_dump(mode="json")
     day = values.pop("day")
     return values | {"start_date": day, "end_date": day}
+
+
+def _rebuild_overrides(conn: sqlite3.Connection) -> None:
+    """Give the overrides table today's rules; SQLite cannot change them in place."""
+    conn.execute(_OVERRIDES.format(name="price_overrides_new"))
+    names = ", ".join(PriceOverride.model_fields)
+    conn.execute(
+        f"INSERT INTO price_overrides_new ({names}) SELECT {names} FROM price_overrides"
+    )
+    conn.execute("DROP TABLE price_overrides")
+    conn.execute("ALTER TABLE price_overrides_new RENAME TO price_overrides")
+    conn.execute(_KEPT)
 
 
 def _move_old_choices(conn: sqlite3.Connection) -> None:
@@ -415,15 +462,19 @@ class PriceChecksRepository:
         self._connect = connect
 
     def ensure_schema(self) -> None:
-        """Create the tables, and move the first version's choices, once."""
+        """Create the tables, and bring an earlier version's up to date, once."""
         with session(self._connect) as conn:
             if conn.execute("PRAGMA user_version").fetchone()[0] >= _VERSION:
                 return
             conn.executescript(_SCHEMA)
             conn.execute("BEGIN IMMEDIATE")
             # Another process may have moved them while this one waited.
-            if conn.execute("PRAGMA user_version").fetchone()[0] < _VERSION:
-                _move_old_choices(conn)
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version < _VERSION:
+                if version < 1:
+                    _move_old_choices(conn)
+                else:
+                    _rebuild_overrides(conn)
                 conn.execute(f"PRAGMA user_version = {_VERSION}")
 
     def run(self) -> PriceCheckRun | None:
@@ -532,11 +583,27 @@ class PriceChecksRepository:
         with session(self._connect) as conn:
             _save(conn, _fix_values(fix), _given(reason))
 
+    def choose_source(
+        self,
+        finding: PriceFinding,
+        source: Source,
+        dates: tuple[date, date],
+        reason: str,
+    ) -> None:
+        """Use another source's prices for one stock between two days."""
+        if source == "App" or dates[0] > dates[1]:
+            raise ValueError("choose another source and dates in order")
+        values = _leave_out(finding, dates[0].isoformat(), dates[1].isoformat())
+        values |= {"kind": "use_source", "source": source}
+        with session(self._connect) as conn:
+            _save(conn, values, _given(reason))
+
     def switch(self, override_id: int, enabled: bool, note: str) -> None:
         """Turn one override on or off, saying why; its own reason stays."""
         action = "Turned on" if enabled else "Turned off"
         with session(self._connect) as conn:
             _change(conn, override_id, _given(note), action, enabled=int(enabled))
+            _check_clash(conn, override_id)
 
     def edit(
         self,
@@ -545,7 +612,7 @@ class PriceChecksRepository:
         dates: tuple[date, date] | None = None,
         data_revision: str | None = None,
     ) -> None:
-        """Change an override's reason and, for left-out dates, its range.
+        """Change an override's reason and, unless it has one day, its range.
 
         ``data_revision`` confirms it for the stock's current prices.
         """
@@ -558,19 +625,27 @@ class PriceChecksRepository:
             if item is None:
                 raise ValueError("that override does not exist")
             if dates is not None:
-                if item.kind != "leave_out":
+                if item.fix is not None:
                     raise ValueError("a split or payout happens on one day")
                 if dates[0] > dates[1]:
                     raise ValueError("the first day is after the last")
                 start, end = (day.isoformat() for day in dates)
                 if conn.execute(
                     "SELECT 1 FROM price_overrides WHERE security_id = ? AND id <> ?"
-                    " AND kind = 'leave_out' AND start_date = ? AND end_date = ?",
-                    (item.security_id, override_id, start, end),
+                    " AND kind = ? AND source = ? AND start_date = ? AND end_date = ?",
+                    (
+                        item.security_id,
+                        override_id,
+                        item.kind,
+                        item.source,
+                        start,
+                        end,
+                    ),
                 ).fetchone():
                     raise ValueError("another override already has those dates")
                 values |= {"start_date": start, "end_date": end}
             _change(conn, override_id, reason, "Changed", **values)
+            _check_clash(conn, override_id)
 
     def findings(self) -> list[ReviewedFinding]:
         """Return every finding with the decision on its price revision."""

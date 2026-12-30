@@ -32,6 +32,7 @@ from app.services.backtest.backtest_launch_service import (
     BacktestLaunchService,
     pinned_left_out_dates,
     pinned_price_corrections,
+    pinned_source_prices,
     pinned_terminal_exits,
     point_in_time_roster,
 )
@@ -67,7 +68,6 @@ from app.services.backtest.reconstruction_roster import CapturedRosterV1
 from app.services.backtest.run_input_manifest import (
     ENGINE_VERSION,
     PinnedSecurityEvidenceV1,
-    PriceCorrectionV1,
     PROTOCOL_SCHEMA_VERSION,
     RunInputManifestV1,
     RunInputManifestV3,
@@ -443,6 +443,9 @@ class PreparationStageEngine(StageWalkEngine):
                         evidence,
                         str(prep.start_month),
                         str(prep.end_month),
+                    ),
+                    "source_prices": pinned_source_prices(
+                        self._prices, evidence, str(prep.end_month)
                     ),
                 }
             )
@@ -1432,7 +1435,7 @@ class BacktestExecutionEngine:
         resolved_security_data: list[SecurityMarketDataV1] = []
         try:
             resolved_security_data.extend(
-                self._resolve_security(item, manifest.price_corrections)
+                self._resolve_security(item, manifest)
                 for item in manifest.securities
             )
         except Exception:
@@ -1508,7 +1511,7 @@ class BacktestExecutionEngine:
     def _resolve_security(
         self,
         item: PinnedSecurityEvidenceV1,
-        corrections: tuple[PriceCorrectionV1, ...] = (),
+        manifest: RunInputManifestV1,
     ) -> SecurityMarketDataV1:
         access = self._prices.open_read(item.price_revision)
         if access.security_id != item.security_id:
@@ -1518,7 +1521,10 @@ class BacktestExecutionEngine:
                 f"Pinned price evidence does not match {item.security_id!r}",
             )
         access.corrections = tuple(
-            x for x in corrections if x.security_id == item.security_id
+            x for x in manifest.price_corrections if x.security_id == item.security_id
+        )
+        access.source_prices = tuple(
+            x for x in manifest.source_prices if x.security_id == item.security_id
         )
         return SecurityMarketDataV1(
             security_id=item.security_id,

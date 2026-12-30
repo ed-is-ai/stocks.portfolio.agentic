@@ -1,4 +1,4 @@
-"""Splits and payouts the user added, applied as a run reads its prices (gh-151).
+"""The user's changes to past prices, applied as a run reads them (gh-151).
 
 Stored evidence never changes. Correcting it on the way out means fills,
 indicators, splits and dividends all follow from one corrected history.
@@ -11,12 +11,13 @@ from dataclasses import replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, Mapping
 
-from app.services.backtest.run_input_manifest import PriceCorrectionV1
+from app.services.backtest.run_input_manifest import PriceCorrectionV1, SourcePricesV1
 
 if TYPE_CHECKING:
     from app.repositories.historical_price_repo import (
         BoundedHistoricalEvidence,
         HistoricalEvidenceReadHandle,
+        StoredHistoricalEvidence,
     )
     from app.repositories.price_checks_repo import PriceFix
 
@@ -125,3 +126,67 @@ def correct(
             actions = _with_action(actions, item, value)
         rows = tuple(_corrected_row(row, item, value) for row in rows)
     return replace(evidence, rows=rows, actions=actions)
+
+
+def use_source[E: (BoundedHistoricalEvidence, StoredHistoricalEvidence)](
+    evidence: E, item: SourcePricesV1
+) -> E:
+    """Return ``evidence`` with another source's prices, payouts and splits.
+
+    Only the chosen dates change. Stored prices are divided by every later split,
+    so the source's as-traded prices are too, and prices before the range are
+    divided by the source's splits inside it instead of the stored ones.
+    """
+    start, end = item.start.isoformat(), item.end.isoformat()
+    days = {row[0].isoformat(): tuple(map(float, row[1:])) for row in item.rows}
+    stored = [
+        (str(a["session"]), _number(a["value"]))
+        for a in evidence.actions
+        if a["action_type"] == "split"
+    ]
+    after = math.prod(value for day, value in stored if day > end)
+    inside = math.prod(value for day, value in stored if start <= day <= end)
+    splits = [(day, values[6]) for day, values in days.items() if values[6] != 1]
+    before = inside / math.prod(value for _, value in splits)
+
+    def scaled(row: Mapping[str, object]) -> Mapping[str, object]:
+        names = [n for n in (*_PRICES, "dividends") if row.get(n) is not None]
+        return {**row, **{n: (_number(row[n]) * before).hex() for n in names}}
+
+    rows: list[Mapping[str, object]] = []
+    actions: list[Mapping[str, object]] = []
+    for row in evidence.rows:
+        day = str(row["session"])
+        if not start <= day <= end:
+            rows.append(scaled(row) if day < start else row)
+            continue
+        if day not in days:
+            raise ValueError(f"{item.source} has no price on {day}")
+        *prices, volume, payout, split = days[day]
+        later = after * math.prod(value for on, value in splits if on > day)
+        new: dict[str, object] = {
+            name: (price / later).hex() for name, price in zip(_PRICES, prices)
+        }
+        new |= {"adj_close": None, "volume": volume.hex()}
+        new |= {"dividends": (payout / later).hex()}
+        new |= {"stock_splits": (0.0 if split == 1 else split).hex()}
+        rows.append({**row, **{name: new[name] for name in new if name in row}})
+    for action in evidence.actions:
+        day = str(action["session"])
+        if day < start and action["action_type"] == "dividend":
+            action = {**action, "value": (_number(action["value"]) * before).hex()}
+        if not start <= day <= end:
+            actions.append(action)
+    first = str(evidence.rows[0]["session"]) if evidence.rows else end
+    for day, (*_, payout, split) in days.items():
+        later = after * math.prod(value for on, value in splits if on > day)
+        for kind, value, none in (
+            ("dividend", payout / later, 0),
+            ("split", split, 1),
+        ):
+            if day >= first and value != none:
+                actions.append(
+                    {"session": day, "action_type": kind, "value": value.hex()}
+                )
+    actions.sort(key=lambda a: (str(a["session"]), str(a["action_type"])))
+    return replace(evidence, rows=tuple(rows), actions=tuple(actions))

@@ -31,7 +31,7 @@
   </span>
 </div>
 
-{% if error %}<div class="alert alert-warning border-0" role="alert">{{ error }}</div>{% endif %}
+{% if error %}<div tabindex="-1" autofocus class="alert alert-warning border-0" role="alert">{{ error }}</div>{% endif %}
 
 {% if not running and run and run.checked_at %}
 <div class="dq-filters" role="group" aria-label="Decision">
@@ -103,6 +103,28 @@
                   aria-label="Undo the decision on {{ f.ticker }}">Undo</button>{% endif %}
           {% endif %}
         </form>
+  {% if f.status == "open" and f.comparisons and f.comparisons[0].sources|length > 1 %}
+  <details class="dq-fix">
+    <summary class="sm-btn sm-btn-secondary">Use one source…</summary>
+    <form hx-post="/data-quality/prices/source?{{ here }}" hx-target="#price-checks" hx-swap="outerHTML"
+          hx-disabled-elt="find button">
+      <input type="hidden" name="security_id" value="{{ f.security_id }}">
+      <input type="hidden" name="finding_kind" value="{{ f.kind }}">
+      <input type="hidden" name="data_revision" value="{{ f.data_revision }}">
+      <label>Which source should backtests use?
+        <select name="source" required class="form-select form-select-sm">
+          <option value="">Choose…</option>
+          {% for name in sources if name in f.comparisons[0].sources %}<option value="{{ name }}">{{ name }}{% if name == "App" %}: keep its prices, mark fine{% endif %}</option>{% endfor %}
+        </select></label>
+      <label>First day <input type="date" name="start" value="{{ f.comparisons|map(attribute='start')|min }}" required class="form-control form-control-sm"></label>
+      <label>Last day <input type="date" name="end" value="{{ f.comparisons|map(attribute='end')|max }}" required class="form-control form-control-sm"></label>
+      <label>Reason <input type="text" name="note" maxlength="500" required class="form-control form-control-sm"></label>
+      <p class="dq-note">Its payouts and splits replace the app's on these dates, so check its return
+        in the table first. A drop with no payout can mean that source missed one.</p>
+      <button type="submit" class="sm-btn sm-btn-primary">Use it and check again</button>
+    </form>
+  </details>
+  {% endif %}
   {% if f.status == "open" and f.kind in ("disagree", "jump") and f.comparisons %}
   <details class="dq-fix">
     <summary class="sm-btn sm-btn-secondary">Add a split or payout…</summary>
@@ -155,17 +177,17 @@
 {% if overrides %}
 <h3 id="price-overrides">Overrides</h3>
 <p class="dq-note">New backtests use the ones that are on. The stored prices and saved results never change.
-  Changes to EODHD or WIKI only correct the comparison above, because backtests do not use those prices.</p>
+  A split or payout added to EODHD or WIKI only matters to the comparison above and on dates that use that source.</p>
 <div class="table-responsive">
 <table class="dq-table">
   <thead><tr><th>Stock</th><th>Change</th><th>Start</th><th>End</th><th>Reason</th><th>State</th><th>History</th></tr></thead>
   <tbody>
   {% for o in overrides %}
-    {% set dates = o.kind == "leave_out" %}
+    {% set dates = o.kind in ("leave_out", "use_source") %}
     <tr id="override-{{ o.id }}"><td class="dq-sec-id">{{ o.ticker }}</td>
-      <td>{% if dates %}Leave prices out{% else %}{{ o.source }}: {% if o.kind == "split" %}{{ "%g"|format(o.amount) }}-for-1 split{% else %}${{ "%g"|format(o.amount) }} payout{% endif %}{% endif %}
+      <td>{% if o.kind == "use_source" %}Use {{ o.source }} prices{% elif dates %}Leave prices out{% else %}{{ o.source }}: {% if o.kind == "split" %}{{ "%g"|format(o.amount) }}-for-1 split{% else %}${{ "%g"|format(o.amount) }} payout{% endif %}{% endif %}
         {% if o.outdated %}<div class="dq-sec-disp">This stock's prices were replaced since.
-          {% if dates %}The dates are still left out: edit it to confirm or change them.{% else %}Not used: add it again if it is still needed.{% endif %}</div>{% endif %}</td>
+          {% if dates %}{{ "That source is still used" if o.kind == "use_source" else "The dates are still left out" }}: edit it to confirm or change them.{% else %}Not used: add it again if it is still needed.{% endif %}</div>{% endif %}</td>
       <td class="text-nowrap">{{ o.start_date }}</td>
       <td class="text-nowrap">{{ o.end_date if dates else "That day only" }}</td>
       <td>{{ o.reason or "None recorded" }}</td>

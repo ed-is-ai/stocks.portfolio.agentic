@@ -18,6 +18,7 @@ from collections.abc import Callable, Iterable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -47,6 +48,8 @@ from app.repositories.price_checks_repo import (
     SourcePrices,
 )
 from app.services.backtest.price_corrections import resolve as resolve_correction
+from app.services.backtest.price_corrections import use_source
+from app.services.backtest.run_input_manifest import SourcePricesV1, SourceRowV1
 from app.services.index_membership.coverage import read_only
 
 #: Prices before this are not used by any backtest.
@@ -469,6 +472,103 @@ def eodhd_prices(
     return None
 
 
+def _eodhd_rows(ticker: str) -> list[tuple]:
+    """Return an EODHD download's as-traded days, payouts and splits.
+
+    Its prices are as traded, but its volume is divided for later splits.
+    """
+
+    def read(kind: str) -> dict[str, dict]:
+        days: dict[str, dict] = {}
+        for folder in reversed(EODHD_PRICE_DIRS):  # The first folder wins.
+            path = folder / f"{ticker.replace('.', '-')}.{kind}.json.gz"
+            if path.exists():
+                rows = json.loads(gzip.decompress(path.read_bytes()))
+                days |= {r["date"]: r for r in rows if isinstance(r, dict)}
+        return days
+
+    paid, ratios = read("div"), {}
+    for day, row in read("splits").items():
+        new, old = map(float, row["split"].split("/"))
+        ratios[day] = new / old
+    found, later = [], 1.0
+    for day, row in sorted(read("eod").items(), reverse=True):
+        prices = [row[name] for name in ("open", "high", "low", "close")]
+        payout = paid[day]["unadjustedValue"] if day in paid else 0.0
+        ratio = ratios.get(day, 1.0)
+        found.append((day, *prices, (row["volume"] or 0) / later, payout, ratio))
+        later *= ratio
+    return found[::-1]
+
+
+def _wiki_rows(ticker: str) -> list[tuple]:
+    with closing(_wiki_connection()) as conn:
+        return conn.execute(
+            "SELECT date, open, high, low, close, COALESCE(volume, 0),"
+            " COALESCE(ex_dividend, 0), COALESCE(split_ratio, 1) FROM wiki_prices"
+            " WHERE ticker = ? ORDER BY date",
+            (ticker.replace(".", "_"),),
+        ).fetchall()
+
+
+def source_prices(
+    evidence: StoredHistoricalEvidence,
+    choice: PriceOverride,
+    fixes: Fixes,
+    *,
+    through: date = date.max,
+) -> SourcePricesV1 | None:
+    """Return the chosen source's prices for the app's days in the range, if any.
+
+    Splits and payouts the user added to that source are included. Raises
+    ``ValueError`` when it has no usable price on one of those days.
+    """
+    assert choice.source != "App"
+    end = min(choice.end_date, through)
+    if choice.source.lower() == evidence.provider:
+        raise ValueError(
+            f"the app's {choice.ticker} prices are already {choice.source}"
+        )
+    read = _eodhd_rows if choice.source == "EODHD" else _wiki_rows
+    held = {
+        date.fromisoformat(day): values
+        for day, *values in read(choice.ticker)
+        if all(values[:4]) and min(values[:4]) > 0
+    }
+    added = {
+        (fix.day, fix.kind): fix.amount
+        for fix in fixes
+        if (fix.security_id, fix.source) == (choice.security_id, choice.source)
+        and fix.data_revision == evidence.data_revision
+    }
+    days = [date.fromisoformat(str(row["session"])) for row in evidence.rows]
+    days = [day for day in days if choice.start_date <= day <= end]
+    if not days:
+        return None
+    if missing := [day for day in days if day not in held]:
+        raise ValueError(
+            f"{choice.source} has no {choice.ticker} price on {len(missing):,} of"
+            f" {_days(len(days))}, the first on {missing[0]}"
+        )
+    rows: list[SourceRowV1] = []
+    for day in days:
+        first, high, low, last, volume, payout, ratio = held[day]
+        payout += added.get((day, "payout"), 0.0)
+        ratio = added.get((day, "split"), ratio)
+        # A rounded high or low can sit just inside the open or the close.
+        high, low = max(first, high, last), min(first, low, last)
+        values = (first, high, low, last, volume, payout, ratio)
+        one, two, three, four, five, six, seven = (Decimal(str(v)) for v in values)
+        rows.append((day, one, two, three, four, five, six, seven))
+    return SourcePricesV1(
+        security_id=choice.security_id,
+        source=choice.source,
+        start=choice.start_date,
+        end=end,
+        rows=tuple(rows),
+    )
+
+
 @dataclass(frozen=True)
 class Member:
     """An index member of the active snapshot and the prices pinned to it."""
@@ -572,9 +672,21 @@ def check_all(
     return findings + check_duplicates(stocks), compared
 
 
-def _load(prices: HistoricalPriceRepository, member: Member, fixes: Fixes) -> Stock:
-    """Read one member's pinned prices, with the user's fixes to them."""
-    evidence = prices.get(member.data_revision)
+def _load(
+    prices: HistoricalPriceRepository,
+    member: Member,
+    fixes: Fixes,
+    choices: Iterable[PriceOverride] = (),
+) -> Stock:
+    """Read one member's pinned prices, with the user's changes to them."""
+    evidence = stored = prices.get(member.data_revision)
+    for choice in choices:
+        if choice.security_id == member.security_id:
+            try:
+                chosen = source_prices(stored, choice, fixes)
+            except ValueError:
+                continue  # That source's file changed since; the flag returns.
+            evidence = use_source(evidence, chosen) if chosen else evidence
     key = (member.security_id, member.data_revision)
     return Stock(
         security_id=member.security_id,
@@ -613,8 +725,10 @@ def _member(security_id: str) -> Member:
     raise ValueError("That stock is no longer in the prepared strategy history")
 
 
-def _read(member: Member, fixes: Fixes) -> tuple[Stock, Others]:
-    stock = _load(_price_store(), member, fixes)
+def _read(
+    member: Member, fixes: Fixes, choices: Iterable[PriceOverride] = ()
+) -> tuple[Stock, Others]:
+    stock = _load(_price_store(), member, fixes, choices)
     with closing(_wiki_connection()) as wiki:
         return stock, _second_sources(wiki, stock, fixes)
 
@@ -647,6 +761,58 @@ def add_fix(repo: PriceChecksRepository, fix: PriceFix, reason: str) -> None:
     _recheck(repo, member)
 
 
+def _chosen(repo: PriceChecksRepository) -> list[PriceOverride]:
+    return [o for o in repo.overrides() if o.enabled and o.kind == "use_source"]
+
+
+def choose_source(
+    repo: PriceChecksRepository,
+    finding: PriceFinding,
+    source: Source,
+    dates: tuple[date, date],
+    reason: str,
+) -> None:
+    """Use another source's prices for some dates, and check the stock again.
+
+    Raises ``ValueError`` when it lacks those prices, another override clashes or
+    no reason is given.
+    """
+    member = _member(finding.security_id)
+    if member.data_revision != finding.data_revision:
+        raise ValueError(f"{finding.ticker} has new prices; check prices again first")
+    _check_choice(repo, member, source, dates)
+    repo.choose_source(finding, source, dates, reason)
+    _recheck(repo, member)
+
+
+def _check_choice(
+    repo: PriceChecksRepository,
+    member: Member,
+    source: Source,
+    dates: tuple[date, date],
+) -> None:
+    """Raise ``ValueError`` when a source cannot give its prices for the dates."""
+    if source == "App":
+        raise ValueError("choose another source")
+    choice = PriceOverride(
+        id=0,
+        security_id=member.security_id,
+        ticker=member.ticker,
+        data_revision=member.data_revision,
+        kind="use_source",
+        source=source,
+        start_date=dates[0],
+        end_date=dates[1],
+        amount=None,
+        reason="",
+        enabled=True,
+        outdated=False,
+    )
+    evidence = _price_store().get(member.data_revision)
+    if source_prices(evidence, choice, repo.fixes()) is None:
+        raise ValueError(f"the app has no {member.ticker} prices on those dates")
+
+
 def _get(repo: PriceChecksRepository, override_id: int) -> PriceOverride:
     for item in repo.overrides():
         if item.id == override_id:
@@ -671,15 +837,20 @@ def switch_override(
     reason is given.
     """
     item = _get(repo, override_id)
-    if item.fix is None:
+    if item.kind == "leave_out":
         repo.switch(override_id, enabled, note)
         return
-    if enabled:
+    if enabled and item.fix is None:
+        dates = item.start_date, item.end_date
+        _check_choice(repo, _member(item.security_id), item.source, dates)
+    elif enabled and item.fix is not None:
         _check_fix(_member(item.security_id), item.fix)
     repo.switch(override_id, enabled, note)
     member = _current(item.security_id)
-    # One made for replaced prices changes nothing that needs checking.
-    if member is not None and member.data_revision == item.data_revision:
+    # A split or payout for replaced prices changes nothing that needs checking.
+    if member is not None and (
+        item.fix is None or member.data_revision == item.data_revision
+    ):
         _recheck(repo, member)
 
 
@@ -689,20 +860,24 @@ def edit_override(
     reason: str,
     dates: tuple[date, date] | None = None,
 ) -> None:
-    """Change an override's reason and, for left-out dates, its start and end.
+    """Change an override's reason and, unless it has one day, its start and end.
 
     Choosing the dates again also confirms them for the stock's current prices.
     """
-    revision = None
+    item, member = _get(repo, override_id), None
     if dates is not None:
-        member = _current(_get(repo, override_id).security_id)
-        revision = None if member is None else member.data_revision
+        member = _current(item.security_id)
+        if member is not None and item.kind == "use_source" and item.enabled:
+            _check_choice(repo, member, item.source, dates)
+    revision = None if member is None else member.data_revision
     repo.edit(override_id, reason, dates, revision)
+    if member is not None and item.kind == "use_source":
+        _recheck(repo, member)
 
 
 def _recheck(repo: PriceChecksRepository, member: Member) -> None:
     """Compare one stock's returns again; refresh its other findings' prices."""
-    stock, others = _read(member, repo.fixes())
+    stock, others = _read(member, repo.fixes(), _chosen(repo))
     kept = [
         PriceFinding(
             **f.model_dump(include=set(PriceFinding.model_fields) - {"comparisons"})
@@ -721,12 +896,12 @@ def run_checks(repo: PriceChecksRepository) -> None:
             members = snapshot_members(conn)
         with closing(read_only(INDEX_MEMBERSHIP_DB)) as conn:
             exits = index_exits(conn)
-        prices, fixes = _price_store(), repo.fixes()
+        prices, fixes, choices = _price_store(), repo.fixes(), _chosen(repo)
         stocks = []
         for done, m in enumerate(members):
             if done % 20 == 0:
                 repo.progress(done, len(members))
-            stocks.append(_load(prices, m, fixes))
+            stocks.append(_load(prices, m, fixes, choices))
         repo.progress(len(members), len(members))
         with closing(_wiki_connection()) as wiki:
             findings, compared = check_all(
@@ -745,7 +920,8 @@ def _wiki_connection() -> sqlite3.Connection:
         return read_only(WIKI_PRICES_DB)
     conn = sqlite3.connect(":memory:")
     conn.execute(
-        "CREATE TABLE wiki_prices (ticker, date, close, ex_dividend, split_ratio)"
+        "CREATE TABLE wiki_prices (ticker, date, open, high, low, close, volume,"
+        " ex_dividend, split_ratio)"
     )
     return conn
 

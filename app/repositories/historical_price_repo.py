@@ -27,7 +27,10 @@ from app.services.backtest.historical_price_evidence import (
 
 if TYPE_CHECKING:
     from app.services.backtest.market_planes import AsTradedRow, CorporateAction
-    from app.services.backtest.run_input_manifest import PriceCorrectionV1
+    from app.services.backtest.run_input_manifest import (
+        PriceCorrectionV1,
+        SourcePricesV1,
+    )
 
 _SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -384,6 +387,8 @@ class HistoricalEvidenceReadHandle:
         self._closed = False
         #: The run's pinned splits and payouts for this security (gh-151).
         self.corrections: tuple[PriceCorrectionV1, ...] = ()
+        #: The ranges where the run uses another source's prices (gh-151).
+        self.source_prices: tuple[SourcePricesV1, ...] = ()
 
     @property
     def metadata(self) -> HistoricalEvidenceMetadata:
@@ -448,11 +453,14 @@ class HistoricalEvidenceReadHandle:
     ) -> BoundedHistoricalEvidence:
         """Read rows through one date, with the run's corrections applied."""
         stored = self._stored(through=through, limit=limit, columns=columns)
-        if not self.corrections:
+        if not self.corrections and not self.source_prices:
             return stored
-        from app.services.backtest.price_corrections import correct
+        from app.services.backtest.price_corrections import correct, use_source
 
-        return correct(stored, self.corrections)
+        changed = correct(stored, self.corrections)
+        for item in self.source_prices:
+            changed = use_source(changed, item)
+        return changed
 
     def _stored(
         self,
@@ -533,8 +541,10 @@ class HistoricalEvidenceReadHandle:
         Dividends are per share as paid that day, not as stored.
         """
         stored = self._stored_actions_on(session_date)
-        if not any(item.action_type == "dividend" for item in stored) and not any(
-            item.session == session_date for item in self.corrections
+        if (
+            not any(item.action_type == "dividend" for item in stored)
+            and not any(item.session == session_date for item in self.corrections)
+            and not any(x.start <= session_date <= x.end for x in self.source_prices)
         ):
             return stored
         from app.services.backtest.corporate_actions import actions_as_paid
