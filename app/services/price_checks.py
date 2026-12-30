@@ -15,12 +15,14 @@ import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Iterable
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
+from threading import Event
 from typing import Literal, cast
 
 import numpy as np
@@ -56,6 +58,7 @@ from app.services.backtest.price_corrections import scale_dividends, use_source
 from app.services.backtest.run_input_manifest import SourcePricesV1, SourceRowV1
 from app.services.index_membership import unify_prices
 from app.services.index_membership.coverage import read_only
+from app.services.ticker_ids import Listing, check_ids
 from app.services.index_membership.ticker_companies import load_companies
 
 #: Prices before this are not used by any backtest.
@@ -271,7 +274,7 @@ def compare(
 def _compared(stock: Stock, others: Others, finding: PriceFinding) -> PriceFinding:
     """Add the prices at both ends of a finding that names no single days."""
     days = stock.prices.loc[str(finding.start_date) : str(finding.end_date)].index
-    if finding.kind == "duplicate" or finding.comparisons or len(days) < 2:
+    if finding.kind in ("duplicate", "reused") or finding.comparisons or len(days) < 2:
         return finding
     ends = compare(stock, others, days[0], days[-1])
     return finding.model_copy(update={"comparisons": (ends,)})
@@ -931,7 +934,7 @@ def choose_source(
         unify_prices.choose(repo, finding, source, dates, reason)
         return
     member = _member(finding.security_id)
-    if member.data_revision != finding.data_revision:
+    if member.data_revision != finding.prices:
         raise ValueError(f"{finding.ticker} has new prices; check prices again first")
     _check_choice(repo, member, source, dates)
     repo.add_range(finding, "use_source", dates, reason, source)
@@ -1181,14 +1184,76 @@ def _recheck(repo: PriceChecksRepository, member: Member) -> None:
     repo.replace_stock(stock.security_id, found)
 
 
+def _check_owners(
+    repo: PriceChecksRepository, members: list[Member], stop: Event
+) -> tuple[list[PriceFinding], dict[str, str]]:
+    """Flag tickers that another company has now."""
+    downloads = _downloads()
+    listings = [
+        Listing(
+            m.security_id,
+            m.ticker,
+            tuple((start.date(), end.date()) for start, end in m.spans),
+            m.data_revision,
+            downloads.get(m.data_revision),
+        )
+        for m in members
+    ]
+    return check_ids(repo, listings, date.today(), stop)
+
+
+def _downloads() -> dict[str, date]:
+    """Return when each price revision was downloaded from Yahoo by its ticker."""
+    with closing(read_only(HISTORICAL_PRICE_CACHE)) as conn:
+        return {
+            revision: date.fromisoformat(acquired[:10])
+            for revision, acquired in conn.execute(
+                "SELECT data_revision, first_acquired_at"
+                " FROM historical_price_revisions WHERE provider = 'yfinance'"
+            )
+        }
+
+
+def _finish(
+    repo: PriceChecksRepository,
+    owners: Future[tuple[list[PriceFinding], dict[str, str]]],
+    findings: list[PriceFinding],
+    stocks: list[Stock],
+    compared: int,
+) -> None:
+    """Store the run, keeping the last flag of any ticker not looked up."""
+    while not wait([owners], timeout=30).done:
+        repo.progress(len(stocks), len(stocks))  # Still going, not stalled.
+    problem = owners.exception()
+    reused, unclear = ([], {}) if problem else owners.result()
+    old = [
+        PriceFinding(**f.model_dump(include=set(PriceFinding.model_fields)))
+        for f in repo.findings()
+        if f.kind == "reused" and (problem or f.security_id in unclear)
+    ]
+    note = None
+    if unclear:
+        note = f"no clear owner was found for {', '.join(sorted({*unclear.values()}))}"
+    revisions = {s.security_id: s.data_revision for s in stocks}
+    repo.finish_run(findings + reused + old, len(stocks), compared, revisions, note)
+    if problem:
+        error = "the prices were checked, but not who has each ticker now"
+        repo.fail_run(f"{error} ({problem or type(problem).__name__})")
+
+
 def run_checks(repo: PriceChecksRepository) -> None:
     """Check every pinned history and store the findings of a claimed run."""
+    stop = Event()
     try:
         with closing(read_only(BACKTEST_DB)) as conn:
             members = snapshot_members(conn)
         with closing(read_only(INDEX_MEMBERSHIP_DB)) as conn:
             exits = index_exits(conn)
         prices, fixes, choices = _price_store(), repo.fixes(), _chosen(repo)
+        # It waits between requests, so it runs while the prices are read.
+        pool = ThreadPoolExecutor(1)
+        owners = pool.submit(_check_owners, repo, members, stop)
+        pool.shutdown(wait=False)
         stocks = []
         for done, m in enumerate(members):
             if done % 20 == 0:
@@ -1199,11 +1264,12 @@ def run_checks(repo: PriceChecksRepository) -> None:
             findings, compared = check_all(
                 stocks, exits, lambda stock: _second_sources(wiki, stock, fixes)
             )
-        revisions = {m.security_id: m.data_revision for m in members}
-        repo.finish_run(findings, len(stocks), compared, revisions)
-    except Exception as error:
+        _finish(repo, owners, findings, stocks, compared)
+    except BaseException as error:  # Also Ctrl-C, which would leave it running.
         repo.fail_run(str(error) or type(error).__name__)
         raise
+    finally:
+        stop.set()
 
 
 def _wiki_connection() -> sqlite3.Connection:

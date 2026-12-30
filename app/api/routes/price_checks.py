@@ -51,6 +51,7 @@ KIND_LABELS: dict[Kind, str] = {
     "volume": "Hardly trades",
     "gap": "Missing days",
     "duplicate": "Same as another",
+    "reused": "Ticker has a new owner",
     "matching": "Match in doubt",
 }
 STATUS_LABELS: dict[Status, str] = {

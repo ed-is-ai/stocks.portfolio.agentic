@@ -28,6 +28,11 @@ def main() -> None:
     run_checks(repo)
     counts = Counter(f.kind for f in repo.findings())
     print(", ".join(f"{kind} {n}" for kind, n in sorted(counts.items())) or "none")
+    run = repo.run()
+    if run is not None and run.partial:
+        print(f"Note: {run.error}")
+    elif run is not None and run.error:
+        raise SystemExit(f"Not finished: {run.error}")
 
 
 if __name__ == "__main__":
